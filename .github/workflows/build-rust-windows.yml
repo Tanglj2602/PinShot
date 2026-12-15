@@ -23,15 +23,27 @@ jobs:
         working-directory: rust
     steps:
       - uses: actions/checkout@v4
-      # ort-sys rc.10 computes DLL destinations from Cargo's OUT_DIR layout.
-      # Keep the tested layout for both editions until the dependency is upgraded.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.0
+      - name: Prepare ONNX Runtime DLL destinations
+        shell: pwsh
+        run: |
+          cargo -V
+          # ort-sys rc.10 walks three parents from OUT_DIR. With Cargo's
+          # build/<crate>/<hash>/out layout that lands in build, not the profile.
+          foreach ($profile in 'debug','release') {
+            foreach ($dir in 'deps','examples') {
+              New-Item -ItemType Directory -Force "target/$profile/build/$dir" | Out-Null
+            }
+          }
       - name: cargo test
         run: cargo test --locked --workspace
       - name: cargo test with OCR
-        run: cargo test --locked --workspace --features ocr
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\target\debug\build;$env:PATH"
+          cargo test --locked --workspace --features ocr
       - name: cargo build --release (no OCR)
         run: cargo build --release --bin pinshot
       - name: version smoke
@@ -51,6 +63,8 @@ jobs:
       - name: stage pinshot-ocr.exe
         shell: pwsh
         run: |
+          Get-ChildItem ./target/release/build -File -Filter '*.dll' |
+            Copy-Item -Destination ./target/release -Force
           Copy-Item -Force .\target\release\pinshot.exe .\target\release\pinshot-ocr.exe
           $out = (& .\target\release\pinshot-ocr.exe --version | Out-String).Trim()
           Write-Host $out
@@ -66,7 +80,7 @@ jobs:
         run: choco install innosetup --yes --no-progress
       - name: Package installer and portable ZIP
         shell: pwsh
-        run: ../tools/package-windows.ps1 -SkipTests
+        run: ../tools/package-windows.ps1 -SkipTests -SkipBuild -ReleaseDir "$PWD/target/release"
       - name: Installation, update and configuration regression tests
         shell: pwsh
         run: |
