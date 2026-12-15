@@ -2,6 +2,7 @@
 //! X11 on Linux. `pinshot-core` stays portable.
 
 mod app;
+mod output;
 #[cfg(not(feature = "lite"))]
 mod automation;
 mod cursor;

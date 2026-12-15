@@ -1,10 +1,7 @@
 //! Settings window (egui). Spawned as `--settings-window` so it has its own
 //! event loop: eframe on a second thread after `gtk::init` fails on Linux, and
 //! winit only allows one loop per process on Windows.
-//!
-//! Tab names and page layout follow 参考工具 Preferences (public UI):
-//! General / Interface / Snip / Paste / Output / Control / About.
-//! PinShot-only keys stay; no 参考工具-only options are invented.
+//! The navigation rail stays fixed while individual pages scroll.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,18 +20,17 @@ use crate::event::AppEvent;
 static OPEN: AtomicBool = AtomicBool::new(false);
 static CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
-/// The preferences window keeps a stable width, while its height follows the
-/// selected tab's content.
-const PREFS_W: f32 = 540.0;
-const PREFS_MIN_W: f32 = 420.0;
-const PREFS_MIN_H: f32 = 220.0;
+const NAV_W: f32 = 164.0;
+const PREFS_W: f32 = 734.0;
+const PREFS_MIN_W: f32 = PREFS_W;
+const PREFS_MIN_H: f32 = 540.0;
 const PREFS_MAX_H: f32 = 760.0;
 const FOOTER_H: f32 = 48.0;
 const FORM_LABEL_W: f32 = 152.0;
 const ROW_H: f32 = 32.0;
 const FORM_GAP: f32 = 12.0;
-const CONTENT_MARGIN: i8 = 16;
-const CONTROL_W: f32 = PREFS_W - 2.0 * CONTENT_MARGIN as f32 - FORM_LABEL_W - FORM_GAP;
+const CONTENT_MARGIN: i8 = 26;
+const CONTROL_W: f32 = PREFS_W - NAV_W - 2.0 * CONTENT_MARGIN as f32 - FORM_LABEL_W - FORM_GAP - 14.0;
 const ACTION_W: f32 = 80.0;
 
 fn prefs_inner_size() -> egui::Vec2 {
@@ -50,6 +46,7 @@ const TABS: &[&str] = &[
     "Control",
     "Translate",
     "Update",
+    "Privacy",
     "About",
 ];
 
@@ -158,7 +155,7 @@ pub fn run_preferences() {
             .with_inner_size([size.x, size.y])
             .with_min_inner_size([PREFS_MIN_W, PREFS_MIN_H])
             .with_max_inner_size([PREFS_W, PREFS_MAX_H])
-            .with_resizable(false)
+            .with_resizable(true)
             .with_always_on_top()
             .with_taskbar(false)
             .with_icon(icon),
@@ -237,15 +234,18 @@ fn apply_theme(ctx: &egui::Context, theme: &str) {
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, color(palette.accent));
     visuals.widgets.active.bg_fill = color(palette.hover);
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, color(palette.accent));
-    visuals.selection.bg_fill = if dark { Color32::from_rgb(38, 69, 104) } else { Color32::from_rgb(222, 237, 252) };
-    visuals.selection.stroke = egui::Stroke::new(1.0, color(palette.accent));
+    visuals.selection.bg_fill = if dark { Color32::from_rgb(32, 58, 91) } else { Color32::from_rgb(220, 235, 255) };
+    visuals.selection.stroke = egui::Stroke::new(1.5, color(palette.accent));
+    visuals.hyperlink_color = color(palette.accent);
+    visuals.extreme_bg_color = color(palette.bg);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1., color(palette.border));
     for widget in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active] {
-        widget.corner_radius = egui::CornerRadius::same(4);
+        widget.corner_radius = egui::CornerRadius::same(6);
     }
     ctx.set_visuals(visuals);
 }
 
-fn system_dark() -> bool {
+pub(crate) fn system_dark() -> bool {
     #[cfg(windows)]
     {
         use windows::core::w;
@@ -287,6 +287,64 @@ fn system_dark() -> bool {
             .map(|s| s.to_ascii_lowercase().contains("dark"))
             .unwrap_or(false)
     }
+}
+
+fn navigation_item(ui: &mut Ui, index: usize, label: &str, active: bool) -> bool {
+    use egui::{vec2, Align2, FontId, Sense, Stroke};
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label));
+    let painter = ui.painter();
+    let accent = ui.visuals().hyperlink_color;
+    let ink = if active { accent } else { ui.visuals().text_color() };
+    if active || response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 7., if active {ui.visuals().selection.bg_fill} else {ui.visuals().widgets.hovered.bg_fill});
+    }
+    let center = rect.left_center() + vec2(20., 0.);
+    let stroke = Stroke::new(1.45, ink);
+    let point = |x,y| center + vec2(x,y);
+    let line = |x,y,u,v| { painter.line_segment([point(x,y),point(u,v)],stroke); };
+    let circle = |x,y,r| { painter.circle_stroke(point(x,y),r,stroke); };
+    let frame = |x,y,w,h| { painter.rect_stroke(egui::Rect::from_min_size(point(x,y),vec2(w,h)),2.,stroke,egui::StrokeKind::Middle); };
+    match index {
+        0 => for (y,x) in [(-5.,-3.),(0.,3.),(5.,-1.)] {
+            line(-7.,y,x-2.,y); circle(x,y,1.75); line(x+2.,y,7.,y);
+        },
+        1 => { frame(-7.,-6.,14.,10.); line(0.,4.,0.,7.); line(-4.,7.,4.,7.); }
+        2 => for x in [-1.,1.] { for y in [-1.,1.] {
+            line(x*7.,y*3.,x*7.,y*7.); line(x*7.,y*7.,x*3.,y*7.);
+        }},
+        3 => { frame(-5.,-7.,10.,14.); frame(-2.,-7.,4.,3.); line(-2.,0.,2.,0.); line(-2.,3.,1.,3.); }
+        4 => { line(0.,-7.,0.,3.); line(-4.,-1.,0.,3.); line(4.,-1.,0.,3.); line(-7.,2.,-7.,7.); line(7.,2.,7.,7.); line(-7.,7.,7.,7.); }
+        5 => { frame(-8.,-5.,16.,10.); for x in [-5.,-2.,1.,4.] { line(x,-2.,x+1.,-2.); } line(-4.,2.,4.,2.); }
+        6 => { line(-8.,-4.,2.,-4.); line(-3.,-7.,-3.,-4.); line(0.,-4.,-7.,5.); line(-6.,-2.,-2.,2.); line(0.,7.,4.,-2.); line(4.,-2.,8.,7.); line(2.,3.,6.,3.); }
+        7 => { circle(0.,0.,7.); line(0.,4.,0.,-4.); line(-3.,-1.,0.,-4.); line(0.,-4.,3.,-1.); }
+        8 => { circle(0.,-3.,4.); painter.rect_filled(egui::Rect::from_min_size(point(-6.,-1.),vec2(12.,8.)),2.,if active { ui.visuals().selection.bg_fill } else { ui.visuals().faint_bg_color }); frame(-6.,-1.,12.,8.); line(0.,2.,0.,4.); }
+        _ => { circle(0.,0.,7.); line(0.,-1.,0.,4.); painter.circle_filled(point(0.,-4.),1.,ink); }
+    }
+    painter.text(rect.left_center()+vec2(39.,0.),Align2::LEFT_CENTER,label,FontId::proportional(14.),ink);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn muted_text(ui: &Ui, text: String) -> RichText {
+    let theme = if ui.visuals().dark_mode { "dark" } else { "light" };
+    let c = crate::draw::UiTheme::resolve(theme).muted;
+    RichText::new(text).color(Color32::from_rgb(c.r, c.g, c.b))
+}
+
+fn settings_toggle(ui: &mut Ui, value: &mut bool, label: String) {
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.), egui::Sense::click());
+    if response.clicked() { *value = !*value; response.mark_changed(); }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, &label));
+    let t = ui.ctx().animate_bool(response.id, *value);
+    let rail = egui::Rect::from_center_size(rect.right_center()-egui::vec2(18.,0.),egui::vec2(36.,20.));
+    let color = if *value { ui.visuals().hyperlink_color } else { ui.visuals().weak_text_color() };
+    let p = ui.painter();
+    p.text(rect.left_center(),egui::Align2::LEFT_CENTER,label,egui::FontId::proportional(14.),ui.visuals().text_color());
+    p.rect_filled(rail,10.,color);
+    if response.has_focus() { p.rect_stroke(rail.expand(3.), 12., egui::Stroke::new(1.,color),egui::StrokeKind::Outside); }
+    let thumb = if *value && ui.visuals().dark_mode {Color32::from_rgb(18,33,49)} else {Color32::WHITE};
+    p.circle_filled(rail.left_center()+egui::vec2(10.+t*16.,0.),if response.hovered(){7.5}else{6.5},thumb);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
 }
 
 fn reveal_dir(path: &Path) {
@@ -380,7 +438,6 @@ impl PrefsApp {
             2 => {
                 self.draft.snip_delay = d.snip_delay;
                 self.draft.skip_abort_confirm = d.skip_abort_confirm;
-                self.draft.history_max = d.history_max;
                 self.draft.dim_alpha = d.dim_alpha;
             }
             3 => {
@@ -408,6 +465,12 @@ impl PrefsApp {
             }
             7 => {
                 self.draft.update = d.update;
+            }
+            8 => {
+                self.draft.history_max = d.history_max;
+                self.draft.history_full_desktop = d.history_full_desktop;
+                self.draft.private_mode = d.private_mode;
+                self.draft.restore_session = d.restore_session;
             }
             _ => {}
         }
@@ -523,6 +586,37 @@ impl eframe::App for PrefsApp {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(tr("PinShot Preferences")));
         apply_theme(ctx, &self.draft.theme);
+        let label = |i: usize| match i {
+            8 => privacy_label("Privacy", "隐私"),
+            5 => privacy_label("Shortcuts", "快捷键"),
+            _ => tr(TABS[i]),
+        };
+        egui::SidePanel::left("settings_navigation")
+            .exact_width(NAV_W)
+            .resizable(false)
+            .frame(egui::Frame::NONE.fill(ctx.style().visuals.faint_bg_color)
+                .inner_margin(egui::Margin::symmetric(10, 16)))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.;
+                ui.horizontal(|ui| {
+                    ui.add_space(6.);
+                    let id = egui::Id::new("pinshot_logo");
+                    let logo = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+                        let (w, h, bytes) = pinshot_core::icons::app_icon_rgba(64);
+                        let texture = ui.ctx().load_texture("app", egui::ColorImage::from_rgba_unmultiplied([w as usize,h as usize], &bytes), Default::default());
+                        ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
+                        texture
+                    });
+                    ui.image((logo.id(), egui::vec2(30., 30.)));
+                    ui.label(RichText::new("PinShot").size(18.).strong());
+                });
+                ui.add_space(18.);
+                for i in [0,1,2,3,4,5,6,8,7,9] {
+                    if cfg!(feature="lite") && i == 6 { continue; }
+                    if i == 2 || i == 8 { ui.add_space(7.); ui.separator(); ui.add_space(7.); }
+                    if navigation_item(ui, i, &label(i), self.tab == i) { self.tab = i; }
+                }
+            });
         egui::TopBottomPanel::bottom("btns")
             .exact_height(FOOTER_H)
             .frame(
@@ -537,9 +631,10 @@ impl eframe::App for PrefsApp {
                         {
                             self.restore_tab();
                         }
-                        if !self.status.is_empty() {
-                            ui.add(egui::Label::new(&self.status).truncate())
-                                .on_hover_text(&self.status);
+                        if self.status.is_empty() {
+                            ui.label(muted_text(ui, privacy_label("Changes save automatically", "更改自动保存")));
+                        } else {
+                            ui.add(egui::Label::new(&self.status).truncate()).on_hover_text(&self.status);
                         }
                     });
                 });
@@ -547,39 +642,16 @@ impl eframe::App for PrefsApp {
         if self.draft != self.saved {
             self.apply();
         }
-        let mut content_height = 0.0_f32;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::central_panel(&ctx.style())
-                    .inner_margin(egui::Margin::symmetric(CONTENT_MARGIN, 12)),
-            )
+            .frame(egui::Frame::central_panel(&ctx.style())
+                .inner_margin(egui::Margin::symmetric(CONTENT_MARGIN, 22)))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
-                    ui.spacing_mut().button_padding = egui::vec2(3.0, 4.0);
-                    let tab_count = TABS.len() - usize::from(cfg!(feature = "lite"));
-                    let tab_width = (ui.available_width() - (tab_count - 1) as f32 * 3.0)
-                        / tab_count as f32;
-                    for (i, name) in TABS.iter().enumerate() {
-                        if cfg!(feature = "lite") && *name == "Translate" { continue; }
-                        let selected = self.tab == i;
-                        if ui
-                            .add_sized(
-                                [tab_width, ROW_H + 4.0],
-                                egui::SelectableLabel::new(
-                                    selected,
-                                    RichText::new(tr(name)).size(11.5),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            self.tab = i;
-                        }
-                    }
-                });
-                ui.add_space(8.0);
+                let title = if self.tab == 8 { privacy_label("Privacy and data", "隐私与数据") } else { label(self.tab) };
+                ui.label(RichText::new(title).size(22.).strong());
+                ui.add_space(6.);
                 ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(10.);
+                egui::ScrollArea::vertical().id_salt(("page", self.tab)).auto_shrink([false, false]).show(ui, |ui| {
                 match self.tab {
                     0 => self.ui_general(ui),
                     1 => self.ui_interface(ui),
@@ -589,27 +661,11 @@ impl eframe::App for PrefsApp {
                     5 => self.ui_control(ui),
                     6 => self.ui_translate(ui),
                     7 => self.ui_update(ui),
+                    8 => self.ui_privacy(ui),
                     _ => self.ui_about(ui),
                 };
-                // `min_rect().max.y` can include the whole available panel and
-                // therefore reports the old window height. The cursor is the
-                // actual end of the controls rendered by the selected tab.
-                content_height = ui.cursor().min.y;
+                });
             });
-        let desired_height = (content_height + FOOTER_H + 10.0)
-            .clamp(PREFS_MIN_H, PREFS_MAX_H);
-        let current_height = ctx.input(|i| {
-            i.viewport()
-                .inner_rect
-                .map(|r| r.height())
-                .unwrap_or(desired_height)
-        });
-        if (current_height - desired_height).abs() > 1.0 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                PREFS_W,
-                desired_height,
-            )));
-        }
     }
 }
 
@@ -655,7 +711,7 @@ impl PrefsApp {
                 _ => tr("Fast (recommended)"),
             };
             let downloading = self.ocr_dl_rx.is_some();
-            ui.add_enabled_ui(!downloading, |ui| {
+            let combo = ui.add_enabled_ui(!downloading, |ui| {
                 egui::ComboBox::from_id_salt("ocr_model")
                     .width(CONTROL_W - OCR_DL_BTN_W - 8.0)
                     .icon(combo_chevron)
@@ -679,6 +735,7 @@ impl PrefsApp {
                 ready,
                 downloading,
                 self.ocr_dl_frac,
+                        combo.response.rect.height(),
             ) {
                 self.start_ocr_model_download();
             }
@@ -701,16 +758,16 @@ impl PrefsApp {
 
     fn ui_interface(&mut self, ui: &mut Ui) {
         form_grid(ui, "prefs_iface", |ui| {
-            let theme_txt = match self.draft.theme.as_str() {
-                "light" => tr("Light"),
-                "dark" => tr("Dark"),
-                _ => tr("System"),
-            };
-            form_combo(ui, tr("Theme:"), "theme", theme_txt, |ui| {
-                ui.selectable_value(&mut self.draft.theme, "system".into(), tr("System"));
-                ui.selectable_value(&mut self.draft.theme, "light".into(), tr("Light"));
-                ui.selectable_value(&mut self.draft.theme, "dark".into(), tr("Dark"));
+            form_label(ui, tr("Theme:"));
+            ui.horizontal(|ui| {
+                for (value, name) in [("system","System"),("light","Light"),("dark","Dark")] {
+                    let active = self.draft.theme == value;
+                    if ui.add_sized([100., 34.], egui::SelectableLabel::new(active, tr(name))).clicked() {
+                        self.draft.theme = value.into();
+                    }
+                }
             });
+            ui.end_row();
         });
     }
 
@@ -742,7 +799,6 @@ impl PrefsApp {
             );
             self.draft.snip_delay = secs;
             form_slider(ui, tr("Mask opacity:"), &mut self.draft.dim_alpha, 0..=200);
-            form_slider(ui, tr("Snip history:"), &mut self.draft.history_max, 1..=50);
         });
         ui.add_space(12.0);
         let mut confirm = !self.draft.skip_abort_confirm;
@@ -1051,9 +1107,8 @@ impl PrefsApp {
             }
         });
         ui.add_space(2.0);
-        ui.weak(tr(
-            "OpenAI requires an API URL, key, and model. Edge is the free fallback if the API is unset or fails.",
-        ));
+        ui.weak(privacy_label("OpenAI requires a URL, key and model. For free translation, choose Edge.",
+            "使用 OpenAI 需填写地址、密钥和模型。免费翻译可选择 Edge。"));
     }
 
     fn start_ocr_model_download(&mut self) {
@@ -1144,6 +1199,43 @@ impl PrefsApp {
         });
     }
 
+    fn ui_privacy(&mut self, ui: &mut Ui) {
+        let label = privacy_label;
+        settings_toggle(ui, &mut self.draft.private_mode, label("Private mode", "隐私模式"));
+        ui.label(muted_text(ui, label("Suspend history and session saving. Private pins stay in memory.", "暂停保存历史和会话。隐私贴图仅保留在内存中。")));
+        ui.separator();
+        ui.add_enabled_ui(!self.draft.private_mode, |ui| {
+            form_grid(ui, "privacy_history", |ui| {
+                form_slider(ui, tr("Snip history:"), &mut self.draft.history_max, 0..=50);
+            });
+            ui.label(label("0 turns history off. By default only the annotated selection is stored.", "设为 0 关闭历史。默认只保存标注后的选区。"));
+            ui.add_enabled_ui(self.draft.history_max > 0, |ui| {
+                settings_toggle(ui, &mut self.draft.history_full_desktop, label("Store entire unredacted desktops", "保存完整桌面原图（包含遮挡前的内容）"));
+            });
+            settings_toggle(ui, &mut self.draft.restore_session, label("Restore original pins and edits on launch", "启动时恢复贴图原图和标注"));
+        });
+        ui.separator();
+        if !cfg!(feature = "lite") {
+            settings_toggle(ui, &mut self.draft.translate.edge_fallback, label("Retry failed translations with Microsoft Edge", "翻译失败时转发到 Microsoft Edge 重试"));
+            ui.label(muted_text(ui, label("OCR runs locally. Translation sends text to your provider.", "OCR 在本地运行。翻译会将文字发送给所选服务。")));
+            ui.separator();
+        }
+        let dir = config::data_dir();
+        ui.horizontal(|ui| {
+            if ui.link(label("Open data folder", "打开数据目录")).clicked() { reveal_dir(&dir); }
+            ui.add(egui::Label::new(muted_text(ui, dir.display().to_string())).truncate()).on_hover_text(dir.display().to_string());
+        });
+        let bytes = ["history", "session"].iter().flat_map(|name| std::fs::read_dir(dir.join(name)).into_iter().flatten().flatten())
+            .filter_map(|item| item.metadata().ok()).map(|meta| meta.len()).sum::<u64>();
+        ui.label(format!("{} {:.1} MiB", label("History and pins", "历史与贴图占用"), bytes as f64 / 1048576.0));
+        if ui.button(label("Clear screenshot history now", "立即清空截图历史")).clicked() {
+            self.status = match request_clear() {
+                Ok(()) => label("Clear requested", "已请求清空历史"),
+                Err(_) => label("Could not request clearing", "无法请求清空历史"),
+            };
+        }
+    }
+
     fn ui_about(&mut self, ui: &mut Ui) {
         ui.label(RichText::new(format!("PinShot {VERSION}")).strong());
     }
@@ -1159,13 +1251,14 @@ fn ocr_model_download_button(
     ready: bool,
     downloading: bool,
     fraction: f32,
+    height: f32,
 ) -> bool {
     let label = if ready && !downloading {
         tr("Downloaded")
     } else {
         tr("Download")
     };
-    let size = egui::vec2(OCR_DL_BTN_W, ROW_H);
+    let size = egui::vec2(OCR_DL_BTN_W, height);
     let sense = if ready || downloading {
         egui::Sense::hover()
     } else {
@@ -1369,6 +1462,18 @@ fn shortcut_sequence(key: &str, ctrl: bool, shift: bool, alt: bool, win: bool) -
     pinshot_core::hotkey::parse_hotkey(&seq).map(|_| seq)
 }
 
+pub(crate) fn privacy_label(en: &str, zh: &str) -> String {
+    if i18n::lang() == Lang::ZhCn { zh } else { en }.to_owned()
+}
+
+pub(crate) fn request_clear() -> Result<(), String> {
+    let dir = config::data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("clear-history.request"), []).map_err(|e| e.to_string())?;
+    crate::ipc::send("reload-settings").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod shortcut_capture_tests {
     use super::*;
@@ -1466,7 +1571,7 @@ mod tests {
                 // egui grids settle column widths across frames.
                 for frame in 0..3 {
                     let _ = ctx.run(egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(PREFS_W, PREFS_MAX_H))),
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(PREFS_W - NAV_W, PREFS_MAX_H))),
                         ..Default::default()
                     }, |ctx| {
                         egui::CentralPanel::default()
@@ -1477,10 +1582,11 @@ mod tests {
                                     2 => app.ui_snip(ui), 3 => app.ui_paste(ui),
                                     4 => app.ui_output(ui), 5 => app.ui_control(ui),
                                     6 => app.ui_translate(ui), 7 => app.ui_update(ui),
-                                    _ => app.ui_about(ui),
+                            8 => app.ui_privacy(ui),
+                            _ => app.ui_about(ui),
                                 }
                                 if frame == 2 {
-                                    assert!(ui.min_rect().right() <= PREFS_W - CONTENT_MARGIN as f32 + 1.0,
+                                    assert!(ui.min_rect().right() <= PREFS_W - NAV_W - CONTENT_MARGIN as f32 + 1.0,
                                         "{lang:?} {} overflows: {:?}", TABS[tab], ui.min_rect());
                                     assert!(ui.cursor().min.y < PREFS_MAX_H - FOOTER_H - 100.0,
                                         "{} exceeds available height", TABS[tab]);
@@ -1499,8 +1605,8 @@ mod tests {
         assert_eq!(size.x, PREFS_W);
         assert_eq!(size.y, PREFS_MIN_H);
         assert!(PREFS_MIN_H >= 200.0);
-        assert!(PREFS_W <= 560.0);
-        assert_eq!(TABS.len(), 9);
+        assert!((PREFS_W - NAV_W) <= 580.0 && NAV_W >= 144.0);
+        assert_eq!(TABS.len(), 10);
         assert_eq!(TABS[6], "Translate");
         assert_eq!(TABS[7], "Update");
         assert!(PREFS_MIN_H < PREFS_MAX_H);
@@ -1555,6 +1661,7 @@ mod tests {
             draft: Config {
                 translate: pinshot_core::config::TranslateSettings {
                     provider: "edge".into(),
+                    edge_fallback: false,
                     api_url: "https://example.invalid".into(),
                     api_key: "sk-x".into(),
                     app_id: String::new(),

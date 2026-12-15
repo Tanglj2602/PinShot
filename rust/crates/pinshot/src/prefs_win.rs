@@ -30,6 +30,7 @@ enum Field {
     Delay,
     Confirm,
     Dbl,
+    Private, Desktop, Restore, Clear, EdgeFallback,
     HistMinus,
     HistPlus,
     ClosedMinus,
@@ -133,7 +134,7 @@ impl PrefsWin {
                 crate::native::focus_window(&self.window);
                 if let Some(f) = self.hit() {
                     self.dispatch_tab_or_click(f);
-                    if !matches!(f, Field::Tab(_) | Field::Hk(_)) {
+                    if !matches!(f, Field::Clear | Field::Tab(_) | Field::Hk(_)) {
                         self.apply();
                     }
                 } else {
@@ -215,7 +216,15 @@ impl PrefsWin {
                     _ => "close".into(),
                 };
             }
-            Field::HistMinus => self.draft.history_max = self.draft.history_max.saturating_sub(1).max(1),
+            Field::Private => self.draft.private_mode ^= true,
+            Field::Desktop => self.draft.history_full_desktop ^= true,
+            Field::Restore => self.draft.restore_session ^= true,
+            Field::EdgeFallback => self.draft.translate.edge_fallback ^= true,
+            Field::Clear => self.status = match crate::prefs::request_clear() {
+                Ok(()) => crate::prefs::privacy_label("Clear requested", "已请求清空历史"),
+                Err(_) => crate::prefs::privacy_label("Could not request clearing", "无法请求清空历史"),
+            },
+            Field::HistMinus => self.draft.history_max = self.draft.history_max.saturating_sub(1),
             Field::HistPlus => self.draft.history_max = (self.draft.history_max + 1).min(50),
             Field::ClosedMinus => self.draft.closed_pins_max = self.draft.closed_pins_max.saturating_sub(1),
             Field::ClosedPlus => self.draft.closed_pins_max = (self.draft.closed_pins_max + 1).min(50),
@@ -282,8 +291,8 @@ impl PrefsWin {
         let h = size.height.max(8) as f32;
         self.hits.clear();
         let mut y = 52.0;
-        let tab_w = ((w - 32.0) / 3.0).max(1.0);
-        for i in 0..3u8 {
+        let tab_w = ((w - 32.0) / 4.0).max(1.0);
+        for i in 0..4u8 {
             self.hits.push(Hit {
                 rect: Rect::new(16.0 + i as f32 * tab_w, 12.0, tab_w, 28.0),
                 field: Field::Tab(i),
@@ -314,6 +323,13 @@ impl PrefsWin {
                 for i in 0..7u8 {
                     if cfg!(feature = "lite") && matches!(i, 4 | 5) { continue; }
                     push(self, 200.0, y, 280.0, Field::Hk(i));
+                    y += 36.0;
+                }
+            }
+            3 => {
+                for field in [Field::Private, Field::Desktop, Field::Restore, Field::Clear, Field::EdgeFallback] {
+                    if cfg!(feature = "lite") && matches!(field, Field::EdgeFallback) { continue; }
+                    push(self, 16.0, y, row_w, field);
                     y += 36.0;
                 }
             }
@@ -351,8 +367,8 @@ impl PrefsWin {
             Rect::new(0.0, 0.0, w as f32, h as f32),
             thm.bg,
         );
-        let tab_w = ((w as f32 - 32.0) / 3.0).max(1.0);
-        for (i, name) in [tr("General"), tr("Hotkeys"), tr("Output")].iter().enumerate() {
+        let tab_w = ((w as f32 - 32.0) / 4.0).max(1.0);
+        for (i, name) in [tr("General"), tr("Hotkeys"), tr("Output"), crate::prefs::privacy_label("Privacy","隐私")].iter().enumerate() {
             let r = Rect::new(16.0 + i as f32 * tab_w, 12.0, tab_w, 28.0);
             fill_rect(
                 &mut pm,
@@ -431,6 +447,17 @@ impl PrefsWin {
                     if cfg!(feature = "lite") && matches!(i, 4 | 5) { continue; }
                     let armed = self.armed == Some(i as u8);
                     y = row_hk(&mut pm, y, lab, val, armed, thm);
+                }
+            }
+            3 => {
+                let label = crate::prefs::privacy_label;
+                let on = |b| if b { "ON" } else { "OFF" };
+                y = row_val(&mut pm, y, &label("Private mode","隐私模式"), on(self.draft.private_mode), thm);
+                y = row_val(&mut pm, y, &label("Raw desktops","完整桌面原图"), on(self.draft.history_full_desktop), thm);
+                y = row_val(&mut pm, y, &label("Restore originals","恢复贴图原图"), on(self.draft.restore_session), thm);
+                y = row_val(&mut pm, y, &label("Clear history","清空历史"), "×", thm);
+                if !cfg!(feature = "lite") {
+                    y = row_val(&mut pm, y, &label("Retry via Edge","失败时转发到 Edge"), on(self.draft.translate.edge_fallback), thm);
                 }
             }
             _ => {
@@ -588,7 +615,7 @@ mod tests {
 
 impl PrefsWin {
     pub fn click_tab(&mut self, i: usize) {
-        self.tab = i.min(2);
+        self.tab = i.min(3);
         self.armed = None;
         self.relayout();
         self.dirty = true;

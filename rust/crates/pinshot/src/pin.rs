@@ -93,7 +93,7 @@ struct OcrGesture {
 pub struct PinWin {
     window: Rc<Window>,
     surface: Surface<Rc<Window>, Rc<Window>>,
-    pub img: Raster,
+    pub img: std::sync::Arc<Raster>,
     pub annot: Annotator,
     pub scale: f32,
     pub opacity: f32,
@@ -107,9 +107,11 @@ pub struct PinWin {
     /// after `request_inner_size`, so consecutive wheel notches must not reread it.
     geom_pos: Option<(i32, i32)>,
     pub closed: bool,
+    pub private: bool,
     dirty: bool,
     pub group: String,
     pub annotating: bool,
+    slider_drag: bool,
     pub automation_mode: bool,
     toolbar: Option<Toolbar>,
     arrow_kind: ArrowKind,
@@ -139,6 +141,8 @@ pub struct PinWin {
     ocr_gesture: Option<OcrGesture>,
     pending_ocr: bool,
     ocr_running: bool,
+    pub job: std::sync::Arc<()>,
+    ocr_shapes: Vec<pinshot_core::annotation::Shape>,
     pending_translate: bool,
     /// Sticky banner (download / recognize). Unlike toast it does not expire.
     status: Option<String>,
@@ -208,7 +212,7 @@ impl PinWin {
         let mut pin = Self {
             window,
             surface,
-            img,
+            img: img.into(),
             annot,
             scale,
             opacity: 1.0,
@@ -219,9 +223,11 @@ impl PinWin {
             last_cursor: Point::ZERO,
             geom_pos: Some((pos.0 - m, pos.1 - m)),
             closed: false,
+            private: false,
             dirty: true,
             group: groups::DEFAULT.into(),
             annotating: false,
+            slider_drag: false,
             automation_mode: false,
             toolbar: None,
             arrow_kind: ArrowKind::Thin,
@@ -251,6 +257,8 @@ impl PinWin {
             ocr_gesture: None,
             pending_ocr: false,
             ocr_running: false,
+            job: Default::default(),
+            ocr_shapes: Vec::new(),
             pending_translate: false,
             status: None,
             ocr_flash_until: None,
@@ -274,7 +282,7 @@ impl PinWin {
     /// Replace an AI session's rendered preview without modifying its geometry.
     pub fn update_automation_image(&mut self, image: Raster) {
         let resized = self.img.width != image.width || self.img.height != image.height;
-        self.img = image;
+        self.img = image.into();
         self.annot.clear();
         self.clear_ocr();
         self.show_toolbar(false);
@@ -466,8 +474,17 @@ impl PinWin {
         self.window.request_redraw();
     }
 
-    pub fn ocr_text(&self) -> Option<String> {
-        self.ocr.as_ref().map(|o| o.page.text.clone())
+    pub fn recognition_current(&self) -> bool {
+        self.ocr_shapes == self.annot.shapes && !self.closed
+    }
+
+    fn cancel_recognition(&mut self) {
+        self.job = Default::default();
+        self.ocr_running = false;
+        self.pending_ocr = false;
+        self.pending_translate = false;
+        self.set_status(None);
+        self.set_translating(false);
     }
 
     pub fn request_ocr(&mut self) {
@@ -480,6 +497,8 @@ impl PinWin {
         if self.ocr_running {
             return false;
         }
+        self.job = Default::default();
+        self.ocr_shapes.clone_from(&self.annot.shapes);
         self.ocr_running = true;
         true
     }
@@ -531,6 +550,7 @@ impl PinWin {
     }
 
     fn clear_ocr(&mut self) {
+        self.cancel_recognition();
         self.ocr = None;
         self.ocr_gesture = None;
     }
@@ -559,8 +579,7 @@ impl PinWin {
     fn copy_hotkey(&mut self) {
         if self.ocr_over_strip(self.last_cursor) {
             if let Some(t) = self.ocr.as_ref().and_then(|o| o.translation.clone()) {
-                let _ = crate::clipboard::write_text(&t);
-                self.show_toast(tr("Copied to clipboard"));
+                self.copy_feedback(crate::clipboard::write_text(&t));
                 return;
             }
         }
@@ -568,13 +587,16 @@ impl PinWin {
             if let Some((a, b)) = ocr.sel {
                 let s = selected_text(&ocr.page.tokens, a, b);
                 if !s.is_empty() {
-                    let _ = crate::clipboard::write_text(&s);
-                    self.show_toast(tr("Copied to clipboard"));
+                    self.copy_feedback(crate::clipboard::write_text(&s));
                     return;
                 }
             }
         }
-        let _ = crate::clipboard::write_image(&self.rendered());
+        self.copy_feedback(crate::clipboard::write_image(&self.rendered()));
+    }
+
+    fn copy_feedback(&mut self, result: Result<(), String>) {
+        self.show_toast(tr(if result.is_ok() { "Copied to clipboard" } else { "Output failed. Retry or save as…" }));
     }
 
     fn expire_toast(&mut self) {
@@ -666,19 +688,19 @@ impl PinWin {
         let mut tb = Toolbar::layout_pin(
             sel,
             over,
-            self.annot.tool,
+            self.annot.option_tool(),
             self.arrow_kind,
             self.annot.option_style(),
         );
-        tb.set_width_value(self.annot.option_width());
-        if self.font_menu_open && self.annot.tool == Some(Tool::Text) {
+        tb.sync(&self.annot);
+        if self.font_menu_open && self.annot.option_tool() == Some(Tool::Text) {
             if let Some(st) = self.annot.option_style() {
                 self.font_menu_offset = tb.attach_font_menu(over, st, self.font_menu_offset);
             }
         } else {
             self.font_menu_open = false;
         }
-        if self.line_menu_open && self.annot.tool == Some(Tool::Line) {
+        if self.line_menu_open && self.annot.option_tool() == Some(Tool::Line) {
             if let Some(st) = self.annot.option_style() {
                 tb.attach_line_menu(over, st);
             }
@@ -738,7 +760,7 @@ impl PinWin {
         let m = (self.margin() * 2) as u32;
         let (ww, hh) = (w + m, h + m + self.strip_h());
         if self.annotating {
-            (ww.max(420), hh + 90)
+            (ww.max(crate::toolbar::PIN_BAR_WIDTH), hh + 90)
         } else {
             (ww, hh)
         }
@@ -956,7 +978,7 @@ impl PinWin {
                 self.annot.set_style_value(Tool::Mosaic, |s| s.size = v.clamp(1, 30));
             }
             TbAction::Color(i) => {
-                if let Some(tool) = self.annot.tool.filter(|t| *t != Tool::Select) {
+                if let Some(tool) = self.annot.option_tool().filter(|t| *t != Tool::Select) {
                     let c = pinshot_core::palette_colors()[i as usize];
                     self.annot.set_style_value(tool, |s| s.color = c);
                 }
@@ -1129,6 +1151,15 @@ impl PinWin {
                     .map(|t| t.contains(self.last_cursor))
                     .unwrap_or(false);
                 self.last_cursor = p;
+                if self.slider_drag && self.annotating {
+                    if let Some(tb) = &self.toolbar {
+                        self.annot.drag_strength(tb.strength_at(p.x));
+                        self.relayout_tb();
+                        self.dirty = true;
+                        self.persist_needed = true;
+                    }
+                    return;
+                }
                 if self.annotating
                 { self.dirty = true; }
                 if self.annotating
@@ -1197,13 +1228,18 @@ impl PinWin {
                     return;
                 }
                 let p = self.last_cursor;
+                if *state == ElementState::Released && std::mem::take(&mut self.slider_drag) {
+                    return;
+                }
                 if *state == ElementState::Pressed {
                     if self.annotating {
                         if let Some(tb) = &self.toolbar {
                             if let Some(a) = tb.hit(p) {
+                            self.slider_drag = matches!(a, TbAction::StrengthSet(_));
                                 self.apply_tb(a);
                                 return;
                             }
+                            if tb.contains(p) { return; }
                         }
                         if self.line_menu_open || self.font_menu_open {
                             self.line_menu_open = false;
@@ -1261,6 +1297,7 @@ impl PinWin {
                             || self.annot.is_editing_text())
                     {
                         self.annot.release(self.img_pt(p));
+                        self.relayout_tb();
                         self.persist_needed = true;
                         self.dirty = true;
                     }
@@ -1355,14 +1392,6 @@ impl PinWin {
                                 self.annot.insert_str(&s);
                             }
                         }
-                        Key::Character(c) if (c.as_str() == "1" || c.as_str() == "[") && !ctrl => {
-                            self.annot.adjust_width(-1);
-                            self.relayout_tb();
-                        }
-                        Key::Character(c) if (c.as_str() == "2" || c.as_str() == "]") && !ctrl => {
-                            self.annot.adjust_width(1);
-                            self.relayout_tb();
-                        }
                         _ => {
                             if !ctrl {
                                 if let Some(t) = event.text.as_deref() {
@@ -1371,12 +1400,24 @@ impl PinWin {
                             }
                         }
                     }
+                    self.persist_needed |= self.annot.text_edit.is_none();
+                    self.relayout_tb();
+                    self.dirty = true;
+                    return;
+                }
+                if self.annotating && !self.mods.alt_key() && crate::toolbar::edit_key(
+                    &mut self.annot, &event.logical_key, self.mods.control_key(), self.mods.shift_key(),
+                ) {
+                    self.relayout_tb();
+                    self.persist_needed = true;
                     self.dirty = true;
                     return;
                 }
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) => {
-                        if self.annotating {
+                    if self.ocr_running || self.ocr.as_ref().is_some_and(|o| o.translating) {
+                        self.cancel_recognition();
+                    } else if self.annotating {
                             self.show_toolbar(false);
                         } else {
                             self.close();
@@ -1495,7 +1536,7 @@ impl PinWin {
     }
 
     pub fn rotate(&mut self, turns: i32) {
-        self.img = self.rendered().rotate90(turns);
+        self.img = self.rendered().rotate90(turns).into();
         self.rotation = ((self.rotation + turns * 90) % 360 + 360) % 360;
         self.annot.clear();
         self.clear_ocr();
@@ -1505,7 +1546,7 @@ impl PinWin {
     }
 
     pub fn flip(&mut self, horizontal: bool) {
-        self.img = self.rendered().flip(horizontal);
+        self.img = self.rendered().flip(horizontal).into();
         if horizontal {
             self.mirror_x = !self.mirror_x;
         } else {
@@ -1520,7 +1561,7 @@ impl PinWin {
 
     pub fn paste(&mut self) {
         if let crate::clipboard::ClipContent::Image(img) = crate::clipboard::read_best() {
-            self.img = img;
+            self.img = img.into();
             self.annot.clear();
             self.clear_ocr();
             self.apply_size();
@@ -1674,7 +1715,7 @@ impl PinWin {
         };
         let rgba = img.to_rgba8();
         if let Some(r) = Raster::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()) {
-            self.img = r;
+            self.img = r.into();
             self.annot.clear();
             self.clear_ocr();
             self.apply_size();
@@ -1702,18 +1743,16 @@ impl PinWin {
     }
 
     fn save(&mut self) {
-        let format = pinshot_core::config::load()
-            .map(|c| c.save_filename_format)
-            .unwrap_or_else(|_| "pinshot-{date}-{time}.png".into());
-        let suggested = pinshot_core::config::expand_save_filename(&format);
-        if let Some(path) = crate::dialog::save_path(&suggested) {
-            if crate::dialog::save_raster(&self.rendered(), &path, 92).is_ok() {
-                self.saved_path = Some(path);
-            }
+        let cfg = pinshot_core::config::load().unwrap_or_default();
+        match crate::output::OutputService(&cfg).save_path(&self.rendered()) {
+            Ok(Some(path)) => self.saved_path = Some(path),
+            Ok(None) => {}
+            Err(_) => self.show_toast(tr("Output failed. Retry or save as…")),
         }
     }
 
     pub fn close(&mut self) {
+        self.job = Default::default();
         self.closed = true;
         self.window.set_visible(false);
     }

@@ -15,7 +15,7 @@ use pinshot_core::history::{HistoryEntry, HistoryView, SnipHistory};
 use pinshot_core::i18n::tr;
 use pinshot_core::magnifier::magnifier_visible;
 use pinshot_core::raster::Raster;
-use pinshot_core::render::compose;
+use crate::output::CaptureDocument;
 use pinshot_core::selection::{DetectMode, Nudge, PressKind, SelState, Selection};
 use pinshot_core::snap::SnapGuides;
 use pinshot_core::wheel::WheelGate;
@@ -93,6 +93,7 @@ pub struct Overlay {
     #[cfg(windows)]
     need_stack: bool,
     pub history: SnipHistory,
+    pub pending_history: Option<std::sync::mpsc::Receiver<SnipHistory>>,
     live_shot: Option<Raster>,
     translate_on_select: bool,
     show_cursor: bool,
@@ -288,11 +289,12 @@ impl Overlay {
             #[cfg(windows)]
             need_stack: true,
             history,
+            pending_history: None,
             live_shot: None,
             translate_on_select,
             show_cursor: false,
             mods: ModifiersState::empty(),
-            history_max: history_max.max(1),
+            history_max,
             held_btn1: false,
             slider_drag: false,
             interacted: false,
@@ -496,6 +498,7 @@ impl Overlay {
     fn commit_annot_release(&mut self, pt: Point) {
         let before = self.annot.shapes.len();
         self.annot.release(self.img_pt(pt));
+        self.relayout_toolbar();
         self.sync_ime();
         if self.annot.shapes.len() > before {
             if let Some(sh) = self.annot.shapes.last() {
@@ -523,6 +526,13 @@ impl Overlay {
 
     pub fn take_result(&mut self) -> Option<OverlayResult> {
         self.result.take()
+    }
+
+    pub fn reset_history(&mut self, max: u32) {
+        self.pending_history = None;
+        self.history = Default::default();
+        self.history_max = max;
+        self.live_shot = None;
     }
 
     pub fn peek_result(&self) -> Option<&OverlayResult> {
@@ -667,19 +677,19 @@ impl Overlay {
             let mut tb = Toolbar::layout(
                 selection.intersect(display),
                 display,
-                self.annot.tool,
+                self.annot.option_tool(),
                 self.arrow_kind,
                 self.annot.option_style(),
             );
-            tb.set_width_value(self.annot.option_width());
-            if self.font_menu_open && self.annot.tool == Some(Tool::Text) {
+            tb.sync(&self.annot);
+            if self.font_menu_open && self.annot.option_tool() == Some(Tool::Text) {
                 if let Some(st) = self.annot.option_style() {
                     self.font_menu_offset = tb.attach_font_menu(display, st, self.font_menu_offset);
                 }
             } else {
                 self.font_menu_open = false;
             }
-            if self.line_menu_open && self.annot.tool == Some(Tool::Line) {
+            if self.line_menu_open && self.annot.option_tool() == Some(Tool::Line) {
                 if let Some(st) = self.annot.option_style() {
                     tb.attach_line_menu(display, st);
                 }
@@ -727,31 +737,45 @@ impl Overlay {
             return None;
         }
         self.annot.finish();
-        if self.annot.shapes.is_empty() && !self.show_cursor {
-            return Some(self.capture.composed.crop(self.sel.normalized()));
-        }
-        let mut composed = compose(&self.capture.composed, &self.annot.shapes);
-        if self.show_cursor {
-            if let Some(mut pm) = composed.to_skia() {
-                crate::draw::paint_pointer(&mut pm, self.img_pt(self.cursor));
-                if let Some(img) = crate::draw::pixmap_to_raster(&pm) {
-                    composed = img;
-                }
-            }
-        }
-        Some(composed.crop(self.sel.normalized()))
+        Some(CaptureDocument {
+            base: &self.capture.composed,
+            shapes: &self.annot.shapes,
+            selection: self.sel.normalized(),
+            cursor: self.show_cursor.then(|| self.img_pt(self.cursor)),
+        }.render())
     }
 
-    fn remember(&mut self) {
-        self.history.push(
-            HistoryEntry::new(self.sel.normalized(), self.capture.composed.clone()),
-            self.history_max,
-        );
+    // Never block the first frame of a new snip on the previous PNG encoder.
+    fn load_pending_history(&mut self) {
+        if let Some(rx) = self.pending_history.take() {
+            if let Ok(history) = rx.recv() { self.history = history; }
+        }
+    }
+
+    pub fn remember(&mut self, img: &Raster, full: bool) {
+        if self.history_max == 0 { return; }
+        self.load_pending_history();
+        let image = if full { std::mem::replace(&mut self.capture.composed, Raster::new(0, 0)) } else { img.clone() };
+        self.history.push(HistoryEntry::new(self.sel.normalized(), image), self.history_max);
+    }
+
+    pub fn resume_editing(&mut self, failed: bool) {
+        #[cfg(windows)]
+        { self.need_stack = true; }
+        self.window.set_visible(true);
+        native::focus_window(&self.window);
+        #[cfg(unix)]
+        {
+            self.ptr_grab_ok = false;
+            self.ensure_overlay_grab();
+            self.key_grab = native::grab_overlay_keys(&self.window, self.proxy.clone());
+        }
+        if failed { self.show_toast(crate::prefs::privacy_label("Output failed. Retry or save as…", "输出失败，请重试或另存为")); }
+        self.mark_dirty();
     }
 
     fn finish_copy(&mut self) {
         if let Some(img) = self.crop() {
-            self.remember();
             crate::logutil::log(&format!("overlay copy {}x{}", img.width, img.height));
             self.release_grab();
             self.result = Some(OverlayResult::Copy(img, self.sel.normalized()));
@@ -761,7 +785,6 @@ impl Overlay {
 
     fn finish_pin(&mut self) {
         if let Some(img) = self.crop() {
-            self.remember();
             let (vx, vy) = self.capture.virtual_origin;
             let r = self.sel.normalized();
             self.release_grab();
@@ -776,7 +799,6 @@ impl Overlay {
 
     fn finish_save(&mut self) {
         if let Some(img) = self.crop() {
-            self.remember();
             self.release_grab();
             self.result = Some(OverlayResult::Save(img));
             self.window.set_visible(false);
@@ -784,11 +806,7 @@ impl Overlay {
     }
 
     fn finish_ocr(&mut self, translate: bool) {
-        if !self.sel.has_sel() {
-            return;
-        }
-        let img = self.capture.composed.crop(self.sel.normalized());
-        self.remember();
+        let Some(img) = self.crop() else { return };
         let pos = native::pin_pos_near_cursor(img.width, img.height);
         self.release_grab();
         self.result = Some(OverlayResult::Ocr(img, translate, pos));
@@ -796,11 +814,9 @@ impl Overlay {
     }
 
     fn step_history(&mut self, dir: i32) {
+        self.load_pending_history();
         if self.history.entries.is_empty() {
             return;
-        }
-        if self.live_shot.is_none() {
-            self.live_shot = Some(self.capture.composed.clone());
         }
         let replay = match self.history.step(dir) {
             HistoryView::Live => None,
@@ -810,42 +826,49 @@ impl Overlay {
                 } else {
                     e.disk.as_deref().and_then(load_hist_raster)
                 };
-                img.map(|image| (e.rect, image))
+                let crop = e.disk.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+                    .map_or_else(|| img.as_ref().is_some_and(|i| (i.width, i.height) == (e.rect.w.round() as u32, e.rect.h.round() as u32)), |n| n.starts_with("crop-"));
+                img.map(|image| (e.rect, image, crop))
             }
         };
         match replay {
             None => {
-                if let Some(live) = self.live_shot.clone() {
-                    self.apply_replay(&live, None);
+                if let Some(live) = self.live_shot.take() {
+                    self.capture.composed = live;
+                    self.apply_replay(None);
                 }
                 self.show_toast(tr("Snip history"));
             }
-            Some((rect, img)) => {
-                self.apply_replay(&img, Some(rect));
+            Some((rect, img, crop)) => {
+                let (w,h) = (self.capture.composed.width, self.capture.composed.height);
+                let (frame, selection) = replay_frame(img, rect, crop, w, h);
+                let old = std::mem::replace(&mut self.capture.composed, frame);
+                if self.live_shot.is_none() { self.live_shot = Some(old); }
+                self.apply_replay(Some(selection));
                 self.show_toast(tr("Snip history"));
             }
         }
     }
 
     fn reuse_last(&mut self) {
-        if let Some(e) = self.history.last().cloned() {
+        self.load_pending_history();
+        if let Some(rect) = self.history.last().map(|entry| entry.rect) {
             // R reapplies the last selection rect on the *current* capture.
             // `,` / `.` still replace the shot via apply_replay.
             self.annot.clear();
-            self.sel.set_rect(e.rect, self.bounds());
+            self.sel.set_rect(rect, self.bounds());
             self.relayout_toolbar();
             crate::logutil::log(&format!(
                 "R last rect {:.0}x{:.0} on live capture {}x{}",
-                e.rect.w, e.rect.h, self.capture.composed.width, self.capture.composed.height
+                rect.w, rect.h, self.capture.composed.width, self.capture.composed.height
             ));
             self.show_toast(tr("Last snip area"));
             self.mark_dirty();
         }
     }
 
-    fn apply_replay(&mut self, img: &Raster, rect: Option<Rect>) {
-        self.capture.composed = img.clone();
-        let _ = self.front.replace_shot(img, hwnd_of(&self.window));
+    fn apply_replay(&mut self, rect: Option<Rect>) {
+        let _ = self.front.replace_shot(&self.capture.composed, hwnd_of(&self.window));
         self.annot.clear();
         if let Some(r) = rect {
             self.sel.set_rect(r, self.bounds());
@@ -966,7 +989,7 @@ impl Overlay {
                 self.annot.set_style_value(Tool::Mosaic, |s| s.size = v.clamp(1, 30));
             }
             TbAction::Color(i) => {
-                if let Some(tool) = self.annot.tool.filter(|t| *t != Tool::Select) {
+                if let Some(tool) = self.annot.option_tool().filter(|t| *t != Tool::Select) {
                     let c = pinshot_core::palette_colors()[i as usize];
                     self.annot.set_style_value(tool, |s| s.color = c);
                 }
@@ -1202,8 +1225,9 @@ impl Overlay {
     fn on_cursor_moved(&mut self, next: Point) {
         if self.slider_drag {
             self.cursor = next;
-            if let Some(TbAction::StrengthSet(v)) = self.toolbar.as_ref().and_then(|t| t.hit(next)) {
-                self.apply_tb(TbAction::StrengthSet(v));
+            if let Some(tb) = &self.toolbar {
+                self.annot.drag_strength(tb.strength_at(next.x));
+                self.relayout_toolbar();
                 self.mark_dirty();
             }
             return;
@@ -1291,7 +1315,7 @@ impl Overlay {
                     return;
                 }
             } else {
-                self.slider_drag = false;
+                if std::mem::take(&mut self.slider_drag) { return; }
             }
         }
         if pressed && self.confirm.is_some() {
@@ -1317,6 +1341,7 @@ impl Overlay {
                     self.mark_dirty();
                     return;
                 }
+                    if tb.contains(pt) { return; }
                 if let Some(a) = tb.hit(pt) {
                     self.apply_tb(a);
                     return;
@@ -1703,14 +1728,6 @@ impl Overlay {
                         self.annot.insert_str(&s);
                     }
                 }
-                Key::Character(c) if (c == "1" || c == "[") && !ctrl => {
-                    self.annot.adjust_width(-1);
-                    self.relayout_toolbar();
-                }
-                Key::Character(c) if (c == "2" || c == "]") && !ctrl => {
-                    self.annot.adjust_width(1);
-                    self.relayout_toolbar();
-                }
                 _ => {
                     if ctrl {
                         // Ctrl+Enter already handled; do not insert 'c' from Ctrl+C etc.
@@ -1720,11 +1737,18 @@ impl Overlay {
                 }
             }
             self.sync_ime();
+            self.relayout_toolbar();
             self.mark_dirty();
             return;
         }
         let ctrl = self.mods.control_key();
-        let _shift = self.mods.shift_key();
+        if self.sel.has_sel() && !self.mods.alt_key()
+            && crate::toolbar::edit_key(&mut self.annot, key, ctrl, self.mods.shift_key())
+        {
+            self.relayout_toolbar();
+            self.mark_dirty();
+            return;
+        }
         match key {
             Key::Named(NamedKey::Escape) => self.request_abort(),
             Key::Named(NamedKey::F1) => self.resnip(),
@@ -2135,7 +2159,25 @@ fn xbutton(detail: u8) -> Option<MouseButton> {
     }
 }
 
-/// Two consecutive QueryPointer ups commit Creating (window-adopt if the
+/// A crop is placed on a blank canvas, never on today's desktop. An unplugged
+/// monitor can leave its old selection outside the new virtual bounds.
+fn replay_frame(img: Raster, rect: Rect, crop: bool, w: u32, h: u32) -> (Raster, Rect) {
+    let bounds = Rect::new(0., 0., w as f32, h as f32);
+    if !crop && (img.width, img.height) == (w,h) { return (img, rect.clamp_inside(bounds)); }
+    let image = if crop { img } else { img.crop(rect) };
+    let selection = Rect::new(rect.x, rect.y, image.width as f32, image.height as f32).clamp_inside(bounds);
+    let (x,y,cols,rows) = selection.to_i32();
+    let mut canvas = Raster::new(w,h);
+    canvas.fill(Rgba::BLACK);
+    let row = cols as usize * 4;
+    for dy in 0..rows as usize {
+        let start = ((y as usize + dy) * w as usize + x as usize) * 4;
+        let src = dy * image.width as usize * 4;
+        canvas.pixels[start..start+row].copy_from_slice(&image.pixels[src..src+row]);
+    }
+    (canvas, selection)
+}
+
 fn load_hist_raster(path: &std::path::Path) -> Option<Raster> {
     let img = image::open(path).ok()?.to_rgba8();
     Raster::from_rgba(img.width(), img.height(), img.into_raw())
@@ -2384,6 +2426,17 @@ mod keysym_tests {
             !super::ink_follows_snip_hole(),
             "preselect / sel hole must not drag annotations"
         );
+    }
+
+    #[test]
+    fn cropped_history_survives_a_monitor_change_without_exposing_other_pixels() {
+        use pinshot_core::{color::Rgba, raster::Raster, geom::Rect};
+        let mut img = Raster::new(20, 10);
+        img.fill(Rgba::WHITE);
+        let (frame, selection) = super::replay_frame(img, Rect::new(3000., 50., 20., 10.), true, 80, 40);
+        assert_eq!(selection, Rect::new(60., 30., 20., 10.));
+        assert_eq!(frame.get(59,30), Some(Rgba::BLACK));
+        assert_eq!(frame.get(60,30), Some(Rgba::WHITE));
     }
 
     #[test]

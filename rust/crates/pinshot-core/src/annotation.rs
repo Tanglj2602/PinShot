@@ -543,6 +543,7 @@ impl Annotator {
         self.push_edit();
         self.shapes.push(shape);
         let i = self.shapes.len() - 1;
+        self.selection_locked.resize(i, false);
         self.selection_locked.push(false);
         // Python `add` sets only `width_target`. `option_target` is
         // live | selected | edit_target | width_target, so Solid/color after a
@@ -553,6 +554,37 @@ impl Annotator {
         self.selected = selectable.then_some(i);
         self.edit_target = selectable.then_some(i);
         self.renumber();
+    }
+
+    pub fn offset_selected(&mut self, dx: f32, dy: f32, duplicate: bool) -> bool {
+        let Some(i) = self.selected.filter(|&i| i < self.shapes.len()) else { return false };
+        if self.sel_mode.is_some() || self.live.is_some() || self.text_edit.is_some() {
+            return false;
+        }
+        let mut shape = self.shapes[i].clone();
+        for point in &mut shape.pts {
+            point.x += dx;
+            point.y += dy;
+        }
+        if duplicate {
+            shape.automation_id = None;
+            self.add(shape);
+            self.selected = Some(self.shapes.len() - 1);
+        } else {
+            self.push_edit();
+            self.shapes[i] = shape;
+        }
+        true
+    }
+
+    // Pointer down takes the undo snapshot via set_style_value.
+    pub fn drag_strength(&mut self, value: i32) {
+        if let Some(i) = self.option_target() {
+            if self.shapes[i].kind == Tool::Mosaic {
+                self.shapes[i].style.size = value;
+            }
+        }
+        self.style_mut(Tool::Mosaic).size = value;
     }
 
     pub fn undo(&mut self) -> bool {
@@ -1063,10 +1095,9 @@ impl Annotator {
 
     pub fn hit_test(&self, img_pt: Point) -> Option<usize> {
         for (i, sh) in self.shapes.iter().enumerate().rev() {
-            if self.selection_locked.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            if sh.kind == Tool::Pen || (matches!(sh.kind, Tool::Marker | Tool::Mosaic) && sh.style.mode == DrawMode::Brush) {
+            if self.tool != Some(Tool::Select)
+                && (self.selection_locked.get(i).copied().unwrap_or(false) || sh.kind.is_brush(&sh.style) && sh.kind != Tool::Eraser)
+            {
                 continue;
             }
             if sh.kind == Tool::Eraser {
@@ -1159,6 +1190,9 @@ impl Annotator {
             if i < self.shapes.len() {
                 self.push_edit();
                 self.shapes.remove(i);
+                if i < self.selection_locked.len() {
+                    self.selection_locked.remove(i);
+                }
                 self.selected = None;
                 self.edit_target = None;
                 self.width_target = None;
@@ -1273,6 +1307,8 @@ impl Annotator {
             let hit = self.hit_test(img_pt);
             self.selected = hit;
             self.edit_target = hit;
+            self.width_target = hit;
+            self.sel_mode = None;
             if let Some(i) = hit {
                 self.sel_mode = Some(SelMode::Move);
                 self.sel_origin = img_pt;
@@ -1643,7 +1679,10 @@ impl Annotator {
             }
             match mode {
                 SelMode::Move => {
-                    let d = img_pt.sub(self.sel_origin);
+                let mut d = img_pt.sub(self.sel_origin);
+                if shift {
+                    if d.x.abs() >= d.y.abs() { d.y = 0.0; } else { d.x = 0.0; }
+                }
                     self.shapes[idx].pts = self.sel_pts0.iter().map(|p| p.add(d)).collect();
                     if let Some(ed) = self.text_edit.as_mut() {
                         if ed.existing == Some(idx) {
@@ -2751,7 +2790,11 @@ mod tests {
                 a.press(bend, false);
                 a.move_to(Point::new(60.0, 15.0), false);
                 a.release(Point::new(60.0, 15.0));
-                assert_eq!(a.selected, None);
+                // Only explicit Select can move an old brush stroke.
+                assert_eq!(a.selected, Some(0));
+                let moved: Vec<_> = expected.iter().map(|p| p.add(Point::new(10.0, 10.0))).collect();
+                assert_eq!(a.shapes[0].pts, moved);
+                assert!(a.undo());
                 assert_eq!(a.shapes[0].pts, expected);
             } else {
                 assert_eq!(a.selected, Some(0));

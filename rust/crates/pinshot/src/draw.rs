@@ -51,14 +51,7 @@ impl UiTheme {
         let dark = match name {
             "dark" => true,
             "light" => false,
-            _ => {
-                std::env::var("GTK_THEME")
-                    .map(|t| t.to_ascii_lowercase().contains("dark"))
-                    .unwrap_or(false)
-                    || std::env::var("GTK_APPLICATION_PREFER_DARK_THEME")
-                        .map(|v| v == "1")
-                        .unwrap_or(false)
-            }
+            _ => crate::prefs::system_dark(),
         };
         if dark {
             Self {
@@ -68,7 +61,7 @@ impl UiTheme {
                 text: Rgba::rgb(236, 237, 240),
                 muted: Rgba::rgb(164, 166, 174),
                 border: Rgba::rgb(82, 84, 92),
-                accent: Rgba::rgb(80, 150, 220),
+                accent: Rgba::rgb(128, 196, 255),
             }
         } else {
             Self {
@@ -78,7 +71,7 @@ impl UiTheme {
                 text: Rgba::rgb(36, 36, 40),
                 muted: Rgba::rgb(108, 110, 118),
                 border: Rgba::rgb(206, 208, 214),
-                accent: Rgba::rgb(61, 143, 209),
+                accent: Rgba::rgb(12, 88, 171),
             }
         }
     }
@@ -159,67 +152,20 @@ fn rounded_path(r: Rect, radius: f32) -> Option<Path> {
     pb.finish()
 }
 
-/// Compact light chrome used by the annotation bar / pin menu (not theme-tinted).
-const CHROME_BG: Rgba = Rgba {
-    r: 252,
-    g: 252,
-    b: 253,
-    a: 255,
-};
-const CHROME_BORDER: Rgba = Rgba {
-    r: 206,
-    g: 208,
-    b: 214,
-    a: 255,
-};
-const CHROME_HOVER: Rgba = Rgba {
-    r: 236,
-    g: 241,
-    b: 247,
-    a: 255,
-};
-const CHROME_SELECTED: Rgba = Rgba {
-    r: 53,
-    g: 148,
-    b: 242,
-    a: 255,
-};
-const CHROME_SELECTED_EDGE: Rgba = Rgba {
-    r: 40,
-    g: 122,
-    b: 210,
-    a: 255,
-};
-const CHROME_CHIP: Rgba = Rgba {
-    r: 243,
-    g: 244,
-    b: 247,
-    a: 255,
-};
-const CHROME_CHIP_ON: Rgba = Rgba {
-    r: 61,
-    g: 143,
-    b: 209,
-    a: 255,
-};
-const CHROME_TEXT: Rgba = Rgba {
-    r: 36,
-    g: 36,
-    b: 40,
-    a: 255,
-};
-const CHROME_SEP: Rgba = Rgba {
-    r: 220,
-    g: 222,
-    b: 226,
-    a: 255,
-};
-const CHROME_ICON: Rgba = Rgba {
-    r: 48,
-    g: 50,
-    b: 56,
-    a: 255,
-};
+thread_local! {
+    static CHROME: std::cell::Cell<UiTheme> = std::cell::Cell::new(UiTheme::resolve("light"));
+}
+
+pub fn set_chrome_theme(name: &str) {
+    CHROME.with(|c| c.set(UiTheme::resolve(name)));
+}
+
+fn chrome() -> UiTheme {
+    CHROME.with(|c| c.get())
+}
+
+const CHROME_SELECTED: Rgba = Rgba { r: 18, g: 103, b: 202, a: 255 };
+const CHROME_SELECTED_EDGE: Rgba = Rgba { r: 40, g: 122, b: 210, a: 255 };
 
 fn paint_soft_shadow(pm: &mut Pixmap, r: Rect, radius: f32, steps: i32) {
     for i in (1..=steps).rev() {
@@ -238,8 +184,8 @@ fn paint_soft_shadow(pm: &mut Pixmap, r: Rect, radius: f32, steps: i32) {
 
 fn paint_chrome_surface(pm: &mut Pixmap, r: Rect, radius: f32) {
     paint_soft_shadow(pm, r, radius, 5);
-    fill_rounded_rect(pm, r, radius, CHROME_BG);
-    stroke_rounded_rect(pm, r, radius, CHROME_BORDER, 1.0);
+    fill_rounded_rect(pm, r, radius, chrome().bg);
+    stroke_rounded_rect(pm, r, radius, chrome().border, 1.0);
 }
 
 fn hover_at(cursor: Option<Point>, r: Rect) -> bool {
@@ -257,7 +203,7 @@ pub fn paint_check_tick(pm: &mut Pixmap, x: f32, y: f32, on: bool) {
         );
         return;
     }
-    fill_rounded_rect(pm, Rect::new(x, y, 12.0, 12.0), 2.5, CHROME_CHIP_ON);
+    fill_rounded_rect(pm, Rect::new(x, y, 12.0, 12.0), 2.5, chrome().accent);
     let mut pb = PathBuilder::new();
     pb.move_to(x + 2.5, y + 6.2);
     pb.line_to(x + 5.0, y + 9.0);
@@ -1342,23 +1288,28 @@ pub fn paint_toolbar(pm: &mut Pixmap, tb: &Toolbar, cursor: Option<Point>) -> Re
         fill_rect(
             pm,
             Rect::new(sx, tb.bar.y + 7.0, 1.0, tb.bar.h - 14.0),
-            CHROME_SEP,
+            chrome().border,
         );
     }
     for b in &tb.buttons {
-        let hot = hover_at(cursor, b.rect);
+        let disabled = (b.action == TbAction::Undo && !tb.can_undo)
+            || (b.action == TbAction::Redo && !tb.can_redo);
+        let hot = !disabled && hover_at(cursor, b.rect);
         if b.checked || hot {
             let fill = if b.checked {
                 CHROME_SELECTED
             } else {
-                CHROME_HOVER
+                chrome().hover
             };
             fill_rounded_rect(pm, b.rect.inflated(-1.0), 4.0, fill);
             if b.checked {
                 stroke_rounded_rect(pm, b.rect.inflated(-1.0), 4.0, CHROME_SELECTED_EDGE, 1.0);
             }
         }
-        let ink = if b.checked { Rgba::WHITE } else { CHROME_ICON };
+        let ink = if disabled { chrome().border } else if b.checked { Rgba::WHITE }
+            else if b.action == TbAction::Copy { chrome().accent }
+            else if hot && b.action == TbAction::Close { Rgba::rgb(222, 61, 69) }
+            else { chrome().text };
         draw_icon(pm, b.icon, b.rect.adjusted(1.0, 1.0, -1.0, -1.0), Some(ink));
     }
     let mut dirty = tb.bar;
@@ -1367,11 +1318,19 @@ pub fn paint_toolbar(pm: &mut Pixmap, tb: &Toolbar, cursor: Option<Point>) -> Re
         if !tb.width_label.is_empty() {
             paint_width_chip(pm, tb.width_label, tb.width_value);
         }
+        for (r, plus) in [(tb.width_minus, false), (tb.width_plus, true)] {
+            if r.is_empty() { continue; }
+            if hover_at(cursor, r) { fill_rounded_rect(pm, r, 4.0, chrome().hover); }
+            fill_rect(pm, Rect::new(r.x + 6.0, r.y + 11.0, 10.0, 2.0), chrome().text);
+            if plus {
+                fill_rect(pm, Rect::new(r.x + 10.0, r.y + 7.0, 2.0, 10.0), chrome().text);
+            }
+        }
         for extra in &tb.extras {
             paint_extra(pm, extra, cursor);
         }
         for sep in &tb.seps {
-            fill_rect(pm, *sep, CHROME_SEP);
+            fill_rect(pm, *sep, chrome().border);
         }
         if let Some(menu) = &tb.menu {
             paint_chrome_surface(pm, menu.rect, 5.0);
@@ -1385,11 +1344,11 @@ pub fn paint_toolbar(pm: &mut Pixmap, tb: &Toolbar, cursor: Option<Point>) -> Re
                         if b.checked {
                             CHROME_SELECTED
                         } else {
-                            CHROME_HOVER
+                            chrome().hover
                         },
                     );
                 }
-                let ink = if b.checked { Rgba::WHITE } else { CHROME_ICON };
+                let ink = if b.checked { Rgba::WHITE } else { chrome().text };
                 if matches!(b.action, crate::toolbar::TbAction::Family(_) | crate::toolbar::TbAction::FontMenuScroll(_)) {
                     let label = if b.tip.is_empty() { pinshot_core::i18n::tr("Default") } else { b.tip.to_string() };
                     let label = fit_toolbar_text(&label, b.rect.w - 12.0, 12.0);
@@ -1399,8 +1358,8 @@ pub fn paint_toolbar(pm: &mut Pixmap, tb: &Toolbar, cursor: Option<Point>) -> Re
                 }
             }
             if let Some((track, thumb)) = menu.scrollbar {
-                fill_rounded_rect(pm, track, 2.0, CHROME_SEP);
-                fill_rounded_rect(pm, thumb, 2.0, CHROME_ICON);
+                fill_rounded_rect(pm, track, 2.0, chrome().border);
+                fill_rounded_rect(pm, thumb, 2.0, chrome().text);
             }
             dirty = dirty.union(menu.rect);
         }
@@ -1414,13 +1373,21 @@ pub fn paint_toolbar(pm: &mut Pixmap, tb: &Toolbar, cursor: Option<Point>) -> Re
             let selected =
                 c.r == tb.custom_value.r && c.g == tb.custom_value.g && c.b == tb.custom_value.b;
             if selected {
-                stroke_rounded_rect(pm, r.inflated(1.0), 2.5, CHROME_SELECTED_EDGE, 1.5);
+                stroke_rounded_rect(pm, r.inflated(1.0), 2.5, chrome().accent, 1.5);
+                let ink = if 299 * c.r as u32 + 587 * c.g as u32 + 114 * c.b as u32 > 155000 {
+                    Rgba::rgb(20, 24, 30)
+                } else { Rgba::WHITE };
+                fill_rounded_rect(pm, r.inflated(-4.0), 2.0, ink);
+            } else if hover_at(cursor, *r) {
+                stroke_rounded_rect(pm, r.inflated(1.0), 2.5, chrome().text, 1.5);
             } else {
-                stroke_rounded_rect(pm, *r, 2.0, Rgba::rgb(170, 172, 176), 1.0);
+                stroke_rounded_rect(pm, *r, 2.0, chrome().border, 1.0);
             }
         }
         if !tb.slider.is_empty() {
             paint_slider(pm, tb.slider, tb.slider_value, tb.slider_min, tb.slider_max);
+            crate::text::blit_into_pm(pm, &tb.slider_value.to_string(), tb.slider.right() + 10.0,
+                tb.slider.y - 2.0, 12, chrome().text, true);
         }
         dirty = dirty.union(pr);
     }
@@ -1476,8 +1443,10 @@ pub fn paint_text_delete(pm: &mut Pixmap, r: Rect) {
 }
 
 fn paint_width_chip(pm: &mut Pixmap, r: Rect, value: i32) {
-    fill_rounded_rect(pm, r, 4.0, CHROME_SELECTED);
-    paint_width_content(pm, r, value, Rgba::WHITE, true);
+    fill_rounded_rect(pm, r, 4.0, chrome().panel);
+    let label = value.to_string();
+    let (w, _) = crate::text::measure(&label, 12, true);
+    crate::text::blit_into_pm(pm, &label, r.x + (r.w - w as f32) * 0.5, r.y + 4.0, 12, chrome().text, true);
 }
 
 fn paint_width_content(pm: &mut Pixmap, r: Rect, value: i32, ink: Rgba, bold: bool) {
@@ -1510,14 +1479,14 @@ fn paint_extra(pm: &mut Pixmap, extra: &TbExtra, cursor: Option<Point>) {
     let hot = hover_at(cursor, extra.rect);
     match extra.kind {
         ExtraKind::Combo => {
-            fill_rounded_rect(pm, extra.rect, 3.0, Rgba::WHITE);
-            stroke_rounded_rect(pm, extra.rect, 3.0, CHROME_BORDER, 1.0);
+            fill_rounded_rect(pm, extra.rect, 3.0, chrome().panel);
+            stroke_rounded_rect(pm, extra.rect, 3.0, chrome().border, 1.0);
             if let Some(icon) = extra.icon {
                 draw_icon(
                     pm,
                     icon,
                     Rect::new(extra.rect.x + 4.0, extra.rect.y + 2.0, 18.0, 18.0),
-                    Some(CHROME_ICON),
+                    Some(chrome().text),
                 );
             }
             if !extra.label.is_empty() {
@@ -1528,7 +1497,7 @@ fn paint_extra(pm: &mut Pixmap, extra: &TbExtra, cursor: Option<Point>) {
                     extra.rect.x + 6.0,
                     extra.rect.y + 4.0,
                     11,
-                    CHROME_TEXT,
+                    chrome().text,
                     false,
                 );
             }
@@ -1538,9 +1507,9 @@ fn paint_extra(pm: &mut Pixmap, extra: &TbExtra, cursor: Option<Point>) {
             let (fill, ink) = if extra.checked {
                 (CHROME_SELECTED, Rgba::WHITE)
             } else if hot {
-                (CHROME_HOVER, CHROME_TEXT)
+                (chrome().hover, chrome().text)
             } else {
-                (Rgba::WHITE, CHROME_TEXT)
+                (chrome().panel, chrome().text)
             };
             fill_rounded_rect(pm, extra.rect, 3.0, fill);
             if extra.checked {
@@ -1556,7 +1525,7 @@ fn paint_extra(pm: &mut Pixmap, extra: &TbExtra, cursor: Option<Point>) {
                     Some(if extra.checked {
                         Rgba::WHITE
                     } else {
-                        CHROME_ICON
+                        chrome().text
                     }),
                 );
             } else {
@@ -1593,13 +1562,16 @@ fn paint_color_nub(pm: &mut Pixmap, r: Rect) {
 
 fn paint_slider(pm: &mut Pixmap, r: Rect, value: i32, min: i32, max: i32) {
     let track = Rect::new(r.x, r.y + r.h * 0.5 - 1.5, r.w, 3.0);
-    fill_rounded_rect(pm, track, 1.5, Rgba::rgb(200, 204, 210));
+    fill_rounded_rect(pm, track, 1.5, chrome().border);
     let t = if max <= min {
         0.0
     } else {
         ((value - min) as f32 / (max - min) as f32).clamp(0.0, 1.0)
     };
     let kx = r.x + t * r.w;
+    if kx > r.x {
+        fill_rounded_rect(pm, Rect::new(r.x, track.y, kx - r.x, track.h), 1.5, chrome().accent);
+    }
     fill_rounded_rect(
         pm,
         Rect::new(kx - 5.0, r.y - 1.0, 10.0, r.h + 2.0),
@@ -1617,7 +1589,7 @@ fn paint_chevron(pm: &mut Pixmap, x: f32, y: f32) {
     if let Some(path) = pb.finish() {
         pm.fill_path(
             &path,
-            &paint(CHROME_ICON),
+            &paint(chrome().text),
             FillRule::Winding,
             Transform::identity(),
             None,
@@ -1718,7 +1690,7 @@ pub fn paint_confirm_abort(pm: &mut Pixmap, w: u32, h: u32, dont: bool) -> Rect 
         lay.frame.x + 16.0,
         lay.frame.y + 14.0,
         14,
-        CHROME_TEXT,
+        chrome().text,
         true,
     );
     paint_check_tick(pm, lay.dont.x, lay.dont.y + 3.0, dont);
@@ -1728,13 +1700,13 @@ pub fn paint_confirm_abort(pm: &mut Pixmap, w: u32, h: u32, dont: bool) -> Rect 
         lay.dont.x + 20.0,
         lay.dont.y + 4.0,
         12,
-        CHROME_TEXT,
+        chrome().text,
         false,
     );
     for (r, label) in [(lay.yes, tr("Yes")), (lay.no, tr("No"))] {
-        fill_rounded_rect(pm, r, 5.0, CHROME_CHIP);
-        stroke_rounded_rect(pm, r, 5.0, CHROME_BORDER, 1.0);
-        crate::text::blit_into_pm(pm, &label, r.x + 22.0, r.y + 5.0, 12, CHROME_TEXT, true);
+        fill_rounded_rect(pm, r, 5.0, chrome().panel);
+        stroke_rounded_rect(pm, r, 5.0, chrome().border, 1.0);
+        crate::text::blit_into_pm(pm, &label, r.x + 22.0, r.y + 5.0, 12, chrome().text, true);
     }
     lay.frame.inflated(8.0)
 }
@@ -1753,7 +1725,7 @@ pub fn paint_color_picker(
         lay.frame.x + 14.0,
         lay.frame.y + 10.0,
         13,
-        CHROME_TEXT,
+        chrome().text,
         true,
     );
     blit_hsv_sv(pm, lay.sv, picker.hsv.0);
@@ -1805,9 +1777,9 @@ pub fn paint_color_picker(
         stroke_rect(pm, *r, Rgba::rgb(60, 60, 60), 1.0);
     }
     for (r, label) in [(lay.ok, tr("OK")), (lay.cancel, tr("Cancel"))] {
-        fill_rounded_rect(pm, r, 5.0, CHROME_CHIP);
-        stroke_rounded_rect(pm, r, 5.0, CHROME_BORDER, 1.0);
-        crate::text::blit_into_pm(pm, &label, r.x + 18.0, r.y + 5.0, 12, CHROME_TEXT, true);
+        fill_rounded_rect(pm, r, 5.0, chrome().panel);
+        stroke_rounded_rect(pm, r, 5.0, chrome().border, 1.0);
+        crate::text::blit_into_pm(pm, &label, r.x + 18.0, r.y + 5.0, 12, chrome().text, true);
     }
     lay.frame.inflated(8.0)
 }
@@ -3036,7 +3008,7 @@ mod tests {
                 16.0,
                 14.0 + i as f32 * 36.0,
                 12,
-                CHROME_TEXT,
+                chrome().text,
                 false,
             );
         }

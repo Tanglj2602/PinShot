@@ -2974,9 +2974,10 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pinshot"
-version = "0.2.14"
+version = "0.3.0"
 dependencies = [
  "arboard",
+ "clipboard-win",
  "eframe",
  "embed-resource",
  "fs2",
@@ -3004,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "pinshot-core"
-version = "0.2.14"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "fontdue",

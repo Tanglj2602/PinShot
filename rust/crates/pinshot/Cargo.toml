@@ -46,6 +46,7 @@ paddle-ocr-rs = { version = "0.6.1", optional = true, default-features = false, 
 embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
+clipboard-win = "5.4"
 ort = { version = "=2.0.0-rc.10", optional = true, default-features = false, features = ["download-binaries", "std", "copy-dylibs"] }
 arboard = { version = "3.4", default-features = false, features = ["image-data", "windows-sys"] }
 uiautomation = "0.22"

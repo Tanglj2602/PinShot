@@ -248,6 +248,34 @@ pub fn compose_pixmap(base: &Raster, shapes: &[Shape]) -> Option<Pixmap> {
     with_composed(base, shapes, Raster::to_skia)
 }
 
+/// Only allocate an output and stroke buffer for the selection. Sample effects in
+/// desktop coordinates to keep mosaic cells and blur edges aligned with the preview.
+pub fn compose_region(base: &Raster, shapes: &[Shape], rect: Rect) -> Raster {
+    let mut out = base.crop(rect);
+    let (x, y, _, _) = rect.intersect(base.bounds()).to_i32();
+    let offset = Transform::from_translate(-(x as f32), -(y as f32));
+    let mut layer = None;
+    for sh in shapes.iter().filter(|sh| !sh.pts.is_empty()) {
+        if matches!(sh.kind, Tool::Mosaic | Tool::Eraser) {
+            let fx = (sh.kind == Tool::Mosaic).then(|| cached_effect(base, sh));
+            let source = fx.as_deref().unwrap_or(base).crop(rect);
+            let pts: Vec<_> = sh.pts.iter().map(|p| Point::new(p.x - x as f32, p.y - y as f32)).collect();
+            if sh.style.mode == DrawMode::Brush {
+                copy_effect_brush(&mut out, &source, &pts, sh.style.width as f32);
+            } else {
+                let r = sh.bounds();
+                copy_effect_rect(&mut out, &source, Rect::new(r.x - x as f32, r.y - y as f32, r.w, r.h));
+            }
+        } else {
+            let Some(pm) = layer.get_or_insert_with(|| Pixmap::new(out.width, out.height)) else { continue };
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+            draw_shape_t(pm, sh, offset);
+            blit_pixmap_at(&mut out, pm, 0, 0);
+        }
+    }
+    out
+}
+
 fn with_composed<T>(base: &Raster, shapes: &[Shape], read: impl FnOnce(&Raster) -> T) -> T {
     COMPOSE_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();

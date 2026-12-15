@@ -11,7 +11,7 @@ use pinshot_core::hotkey::Command;
 use pinshot_core::i18n::{set_lang, tr};
 use pinshot_core::raster::Raster;
 use pinshot_core::session::{
-    next_pin_filename, pin_png_path, ClosedPin, ClosedStack, PinSnapshot, SessionFile,
+    pin_png_path, ClosedPin, ClosedStack, PinSnapshot, SessionFile,
 };
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -38,6 +38,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     let cfg = config::load().unwrap_or_default();
     crate::logutil::set_level(&cfg.log_level);
     set_lang(cfg.lang());
+    crate::draw::set_chrome_theme(&cfg.theme);
 
     let cmd = crate::ipc::parse_cli_cmd(&args);
     match crate::ipc::claim_or_forward(cmd)? {
@@ -83,6 +84,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         automation_pins: HashMap::new(),
         closed: ClosedStack::default(),
         history: SnipHistory::new(),
+        storage: PersistenceService::default(),
+        pending_history: None,
         group_vis,
         start_snip,
         start_pin,
@@ -99,6 +102,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         prefs: None,
         pin_menu: None,
         translate_popup: None,
+        selection_job: Default::default(),
         menu_pin: None,
         menu_esc_until: None,
         menu_raise_until: None,
@@ -175,7 +179,13 @@ struct DesktopRestore {
     discard_dxgi_frame: bool,
 }
 
+#[path = "persistence.rs"]
+mod persistence;
+use persistence::PersistenceService;
+
 struct App {
+    storage: PersistenceService,
+    pending_history: Option<std::sync::mpsc::Receiver<SnipHistory>>,
     cfg: Config,
     proxy: winit::event_loop::EventLoopProxy<AppEvent>,
     hotkeys: Option<HotkeyHost>,
@@ -203,6 +213,7 @@ struct App {
     prefs: Option<crate::prefs_win::PrefsWin>,
     pin_menu: Option<crate::pin_menu::PinMenuWin>,
     translate_popup: Option<TranslatePopup>,
+    selection_job: std::sync::Arc<()>,
     menu_pin: Option<WindowId>,
     /// Swallow Escape on pins after the menu closes so the still-held Esc
     /// does not close the pin (and persist/reap must not drop the others).
@@ -317,12 +328,33 @@ impl App {
     fn apply_cfg(&mut self, cfg: Config) {
         crate::logutil::set_level(&cfg.log_level);
         set_lang(cfg.lang());
+        crate::draw::set_chrome_theme(&cfg.theme);
         if cfg.run_at_login != autostart::is_enabled() {
             if let Err(e) = autostart::set_enabled(cfg.run_at_login) {
                 crate::logutil::error(&format!("autostart: {e}"));
             }
         }
+        let reset = cfg.history_full_desktop != self.cfg.history_full_desktop
+            || cfg.private_mode != self.cfg.private_mode || cfg.history_max != self.cfg.history_max
+            || data_dir().join("clear-history.request").exists();
+        if reset {
+            self.storage.flush();
+            self.pending_history = None;
+            self.history = SnipHistory::new();
+            if let Some(ov) = self.overlay.as_mut() {
+                ov.reset_history(if cfg.private_mode { 0 } else { cfg.history_max });
+            }
+        }
+        if (!cfg.restore_session || cfg.private_mode) && self.cfg.restore_session && !self.cfg.private_mode {
+            self.storage.session(Vec::new(), Vec::new());
+            self.storage.flush();
+        }
+        if cfg.private_mode {
+            self.closed = ClosedStack::default();
+            for p in &mut self.pins { p.private = true; }
+        }
         self.cfg = cfg;
+        if reset { self.apply_history_settings(); }
         self.hotkeys = None;
         self.rebuild_tray();
         if let Some(fb) = &mut self.fallback {
@@ -424,33 +456,35 @@ impl App {
             return;
         }
         self.restore.wait_after_overlay = false;
+        crate::draw::set_chrome_theme(&self.cfg.theme);
         crate::logutil::log("begin_snip capture");
-        if self.history.entries.is_empty() {
+        if self.pending_history.is_none() && !self.cfg.private_mode && self.cfg.history_max > 0 && self.history.entries.is_empty() {
             self.restore_history();
         }
         let t0 = Instant::now();
         let translate = self.snip.translate_next;
         self.snip.translate_next = false;
         crate::logutil::step("before capture");
+        let dump = self.dump_capture && !self.cfg.private_mode;
         #[cfg(unix)]
         if self.input_hold.is_none() {
             self.input_hold = Some(crate::x11util::InputHold::grab());
         }
         #[cfg(unix)]
-        let grabbed = Capture::grab_while_held(self.dump_capture);
+        let grabbed = Capture::grab_while_held(dump);
         #[cfg(not(unix))]
         let grabbed = if self.restore.discard_dxgi_frame {
             self.restore.discard_dxgi_frame = false;
-            Capture::grab_fresh(self.dump_capture)
+            Capture::grab_fresh(dump)
         } else {
-            Capture::grab(self.dump_capture)
+            Capture::grab(dump)
         };
         match grabbed {
             Ok(cap) => match Overlay::start(
                 event_loop,
                 cap,
                 SnipHistory::new(),
-                self.cfg.history_max,
+                if self.cfg.private_mode { 0 } else { self.cfg.history_max },
                 self.cfg.dim_alpha,
                 translate,
                 self.proxy.clone(),
@@ -460,6 +494,7 @@ impl App {
             ) {
                 Ok(mut ov) => {
                     ov.history = std::mem::take(&mut self.history);
+                    ov.pending_history = self.pending_history.take();
                     self.pump_win = Some(ov.window_rc());
                     self.overlay = Some(ov);
                     self.snip_phase = SnipPhase::Overlay;
@@ -505,7 +540,9 @@ impl App {
         pos: Option<(i32, i32)>,
         group: Option<String>,
     ) {
-        self.spawn_pin_ex(event_loop, img, pos, group, true);
+        if let Err(e) = self.spawn_pin_ex(event_loop, img, pos, group, true) {
+            crate::logutil::error(&format!("pin: {e}"));
+        }
     }
 
     fn spawn_pin_ex(
@@ -515,10 +552,11 @@ impl App {
         pos: Option<(i32, i32)>,
         group: Option<String>,
         persist: bool,
-    ) {
+    ) -> Result<WindowId, String> {
         let pos = pos.unwrap_or_else(|| native::pin_pos_near_cursor(img.width, img.height));
         match PinWin::create(event_loop, img, pos) {
             Ok(mut p) => {
+                p.private = self.cfg.private_mode;
                 if let Some(g) = group {
                     p.group = g;
                 }
@@ -526,12 +564,14 @@ impl App {
                 if !vis || self.pins_hidden {
                     p.hide();
                 }
+                let id = p.window_id();
                 self.pins.push(p);
                 if persist {
                     self.persist_session();
                 }
+                Ok(id)
             }
-            Err(e) => crate::logutil::error(&format!("pin: {e}")),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -543,9 +583,33 @@ impl App {
             self.overlay = Some(ov);
             return;
         };
+        use crate::output::OutputService;
+        let outcome = match &res {
+            OverlayResult::Copy(img, _) => OutputService::copy(img),
+            OverlayResult::Save(img) => OutputService(&self.cfg).save(img),
+            OverlayResult::Pin(img, _, pos) => self.spawn_pin_ex(event_loop, img.clone(), Some(*pos), None, true).map(|_| true),
+            OverlayResult::Ocr(img, translate, pos) => self.handle_overlay_ocr(event_loop, img.clone(), *translate, *pos).map(|_| true),
+            _ => Ok(true),
+        };
+        if !matches!(outcome, Ok(true)) {
+            if outcome.is_err() { crate::logutil::error("output failed, returning to editor"); }
+            ov.resume_editing(outcome.is_err());
+            self.overlay = Some(ov);
+            return;
+        }
+        let persist = res.writes_history() && !self.cfg.private_mode && self.cfg.history_max > 0;
+        if persist {
+            match &res {
+                OverlayResult::Copy(img, _) | OverlayResult::Save(img) |
+                OverlayResult::Pin(img, ..) | OverlayResult::Ocr(img, ..) =>
+                    ov.remember(img, self.cfg.history_full_desktop),
+                _ => {}
+            }
+        }
         self.history = std::mem::take(&mut ov.history);
-        self.history.entries.truncate(self.cfg.history_max as usize);
-        let persist = res.writes_history();
+        if let Some(pending) = ov.pending_history.take() {
+            self.pending_history = Some(pending);
+        }
         let resnip = matches!(res, OverlayResult::Resnip);
         self.snip_phase = SnipPhase::Idle;
         ov.hide_for_capture();
@@ -554,13 +618,7 @@ impl App {
         crate::logutil::log("overlay closed");
         crate::native::release_stray_grabs();
         self.retire_pump_window();
-        if matches!(&res, OverlayResult::Copy(..)) {
-            self.handle_overlay_result(event_loop, res);
-            self.persist_overlay_history(persist);
-        } else {
-            self.persist_overlay_history(persist);
-            self.handle_overlay_result(event_loop, res);
-        }
+        self.persist_overlay_history(persist);
         if resnip {
             self.restore.wait_after_overlay = true;
             self.restore.discard_dxgi_frame = true;
@@ -574,61 +632,25 @@ impl App {
         }
     }
 
-    fn handle_overlay_result(&mut self, event_loop: &ActiveEventLoop, res: OverlayResult) {
-        match res {
-            OverlayResult::Copy(img, _) => {
-                if clipboard::write_image(&img).is_ok() {
-                    crate::logutil::log("clipboard: image copied successfully");
-                }
-            }
-            OverlayResult::Pin(img, _, pos) => self.spawn_pin(event_loop, img, Some(pos), None),
-            OverlayResult::Save(img) => self.save_overlay_image(&img),
-            OverlayResult::Ocr(img, translate, pos) => {
-                self.handle_overlay_ocr(event_loop, img, translate, pos)
-            }
-            OverlayResult::Cancel => {}
-            OverlayResult::Resnip => {}
-        }
-    }
-
     fn persist_overlay_history(&mut self, persist: bool) {
-        // Keep DXGI warm between screenshots. Reopening D3D11 and
-        // DuplicateOutput on every F1 puts initialization on the hot path.
         if persist {
-            let t0 = Instant::now();
-            if let Err(err) = persist_history_at(&mut self.history, &data_dir()) {
-                crate::logutil::error(&format!("persist history: {err}"));
-                return;
-            }
-            crate::logutil::log(&format!(
-                "persist history {} entries in {}ms",
-                self.history.entries.len(),
-                t0.elapsed().as_millis()
-            ));
+            self.pending_history = Some(self.storage.history(std::mem::take(&mut self.history), self.cfg.history_full_desktop));
         } else {
-            crate::logutil::log("skip history persist (cancel/resnip)");
-        }
-        // Full-desktop history frames stay on disk; only metadata remains hot.
-        for entry in &mut self.history.entries {
-            if entry.disk.is_some() {
-                entry.evict_pixels();
-            }
+            self.history.evict_pixels();
         }
     }
 
-    fn save_overlay_image(&self, img: &Raster) {
-        let folder = self.cfg.quick_save_folder.trim();
-        let filename = pinshot_core::config::expand_save_filename(&self.cfg.save_filename_format);
-        let suggested = if folder.is_empty() {
-            filename.clone()
-        } else {
-            let sep = if cfg!(windows) { "\\" } else { "/" };
-            format!("{folder}{sep}{filename}")
-        };
-        if let Some(path) = crate::dialog::save_path(&suggested) {
-            if crate::dialog::save_raster(img, &path, self.cfg.image_quality).is_ok() {
-                crate::logutil::log("output: image saved successfully");
+    fn apply_history_settings(&mut self) {
+        let dir = data_dir();
+        let request = dir.join("clear-history.request");
+        if request.exists() {
+            match persistence::save_history(&mut SnipHistory::new(), &dir, false) {
+                Ok(()) => { let _ = std::fs::remove_file(request); }
+                Err(e) => crate::logutil::error(&format!("clear history: {e}")),
             }
+        } else if !self.cfg.private_mode && HistoryFile::path(&dir).exists() {
+            self.restore_history();
+            self.persist_overlay_history(true);
         }
     }
 
@@ -638,15 +660,16 @@ impl App {
         img: Raster,
         translate: bool,
         pos: (i32, i32),
-    ) {
-        self.spawn_pin(event_loop, img.clone(), Some(pos), None);
-        if let Some(p) = self.pins.last_mut() {
+    ) -> Result<(), String> {
+        let created = self.spawn_pin_ex(event_loop, img.clone(), Some(pos), None, true)?;
+        if let Some(p) = self.pins.iter_mut().find(|p| p.window_id() == created) {
             if p.start_ocr() {
                 p.set_status(Some(tr("Recognizing…")));
                 let id = p.window_id();
                 self.spawn_ocr(id, img, translate);
             }
         }
+        Ok(())
     }
 
     fn request_quit(&mut self, event_loop: &ActiveEventLoop) {
@@ -663,6 +686,7 @@ impl App {
         }
         self.prefs = None;
         self.persist_session();
+        self.storage.flush();
         crate::ocr_run::release_engine();
         crate::logutil::log("quit persist done");
         // The fallback termination thread can run even if tray teardown stalls.
@@ -708,6 +732,8 @@ impl App {
             "ocr start {}x{} translate={translate}",
             img.width, img.height
         ));
+        let Some(p) = self.pins.iter().find(|p| p.window_id() == pin) else { return };
+        let job = std::sync::Arc::downgrade(&p.job);
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let mut last = String::new();
@@ -715,7 +741,7 @@ impl App {
                 if msg != last {
                     last = msg.to_string();
                     let _ = proxy.send_event(AppEvent::OcrProgress {
-                        pin,
+                        pin, job: job.clone(),
                         message: msg.to_string(),
                     });
                 }
@@ -731,7 +757,7 @@ impl App {
                 Err(e) => crate::logutil::log(&format!("ocr empty: {e}")),
             }
             let _ = proxy.send_event(AppEvent::OcrDone {
-                pin,
+                pin, job,
                 result,
                 translate,
             });
@@ -739,17 +765,19 @@ impl App {
     }
 
     fn spawn_translate(&self, pin: winit::window::WindowId, text: String) {
+        let Some(p) = self.pins.iter().find(|p| p.window_id() == pin) else { return };
+        let job = std::sync::Arc::downgrade(&p.job);
         let text = pinshot_core::ocr::page_for_translate(&text);
         let proxy = self.proxy.clone();
         let settings = self.cfg.translate.clone();
         let ui_lang = self.cfg.language.clone();
         std::thread::spawn(move || {
             let result =
-                crate::translate_run::translate_with(&settings, &ui_lang, &text).map_err(|e| {
+                crate::translate_run::translate_job(&job, &settings, &ui_lang, &text).map_err(|e| {
                     crate::logutil::error("translate: background request failed");
                     e
                 });
-            let _ = proxy.send_event(AppEvent::TranslateDone { pin, result });
+            let _ = proxy.send_event(AppEvent::TranslateDone { pin, job, result });
         });
     }
 
@@ -782,14 +810,18 @@ impl App {
     fn restore_closed(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(c) = self.closed.pop() {
             if let Some(img) = decode_png(&c.png) {
-                self.spawn_pin(event_loop, img, Some(c.pos), Some(c.group));
-                if let Some(p) = self.pins.last_mut() {
+                let Ok(id) = self.spawn_pin_ex(event_loop, img, Some(c.pos), Some(c.group.clone()), false) else {
+                    self.closed.push(c, self.cfg.closed_pins_max);
+                    return;
+                };
+                if let Some(p) = self.pins.iter_mut().find(|p| p.window_id() == id) {
                     p.set_shadow(c.shadow);
                     p.thumb = c.thumb;
                     p.set_scale(c.scale);
                     p.set_opacity_ex(c.opacity, false);
                     p.persist_needed = false;
                 }
+                self.persist_session();
             }
         }
     }
@@ -807,19 +839,14 @@ impl App {
         let Some(p) = self.pins.iter_mut().find(|p| p.window_id() == pin) else {
             return;
         };
-        if let Some(text) = p.ocr_text() {
-            if !text.trim().is_empty() {
-                p.set_translating(true);
-                self.spawn_translate(pin, text);
-                return;
-            }
-        }
+        // OCR text may predate a redaction. Always recognize the visible document.
+        if !p.start_ocr() { return; }
         p.set_status(Some(tr("Recognizing…")));
         let img = p.rendered();
         self.spawn_ocr(pin, img, true);
     }
 
-    fn selection_translate(&self) {
+    fn selection_translate(&mut self) {
         if cfg!(feature = "lite") { return; }
         #[cfg(not(windows))]
         {
@@ -828,70 +855,39 @@ impl App {
         }
         #[cfg(windows)]
         {
+            self.selection_job = Default::default();
+            let job = std::sync::Arc::downgrade(&self.selection_job);
             let proxy = self.proxy.clone();
             std::thread::spawn(move || {
-                let backup = clipboard::read_best();
-                if crate::win32::send_ctrl_c().is_err() {
-                    let _ = proxy.send_event(AppEvent::SelectionText(Err(tr(
-                        "Could not copy selected text.",
-                    ))));
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(80));
-                let text = match clipboard::read_best() {
-                    ClipContent::Text(t) => t,
-                    _ => String::new(),
-                };
-                if let ClipContent::Image(img) = backup {
-                    let _ = clipboard::write_image(&img);
-                }
-                let result = if text.trim().is_empty() {
-                    Err(tr("Could not copy selected text."))
-                } else {
-                    Ok(text)
-                };
-                let _ = proxy.send_event(AppEvent::SelectionText(result));
+                let result = crate::output::selected_text().map_err(|_| tr("Could not copy selected text."));
+                let _ = proxy.send_event(AppEvent::SelectionText(job, result));
             });
         }
     }
 
     fn spawn_selection_translation(&self, source: String) {
+        let job = std::sync::Arc::downgrade(&self.selection_job);
         let proxy = self.proxy.clone();
         let settings = self.cfg.translate.clone();
         let ui_lang = self.cfg.language.clone();
         let input = source.clone();
         std::thread::spawn(move || {
-            let result = crate::translate_run::translate_with(&settings, &ui_lang, &input)
+            let result = crate::translate_run::translate_job(&job, &settings, &ui_lang, &input)
                 .map_err(|e| { crate::logutil::error("selection_translate: background request failed"); e });
-            let _ = proxy.send_event(AppEvent::SelectionTranslation { source, result });
+            let _ = proxy.send_event(AppEvent::SelectionTranslation { job, source, result });
         });
     }
 
     fn persist_session(&self) {
-        let dir = data_dir();
+        if !self.cfg.restore_session || self.cfg.private_mode { return; }
         let mut snaps = Vec::new();
         for p in &self.pins {
-            if p.closed {
-                continue;
-            }
-            let file = next_pin_filename(&snaps);
-            // Persist the original pixels + annotation shapes (Python bakes
-            // composed() into the PNG; we keep them separate so restore still
-            // lets the user undo/edit after a restart).
-            let png = encode_png(&p.img);
-            if png.is_empty() {
-                continue;
-            }
-            let path = pin_png_path(&dir, &file);
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::write(&path, &png).is_err() {
+            if p.closed || p.private {
                 continue;
             }
             let (x, y) = p.img_origin();
-            snaps.push(PinSnapshot {
-                file,
+            snaps.push((PinSnapshot {
+                file: String::new(),
                 x,
                 y,
                 scale: p.scale,
@@ -900,13 +896,9 @@ impl App {
                 shapes: p.annot.shapes.clone(),
                 shadow: p.shadow,
                 thumb: p.thumb,
-            });
+            }, p.img.clone()));
         }
-        let sess = SessionFile {
-            groups: self.cfg.groups.clone(),
-            pins: snaps,
-        };
-        let _ = sess.save(&dir);
+        self.storage.session(self.cfg.groups.clone(), snaps);
     }
 
     fn restore_session(&mut self, event_loop: &ActiveEventLoop) {
@@ -916,6 +908,7 @@ impl App {
             self.cfg.groups = sess.groups;
         }
         for snap in sess.pins {
+            if !persistence::numbered(&snap.file, "pin-") { continue; }
             let path = pin_png_path(&dir, &snap.file);
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
@@ -923,14 +916,14 @@ impl App {
             let Some(img) = decode_png(&bytes) else {
                 continue;
             };
-            self.spawn_pin_ex(
+            let Ok(id) = self.spawn_pin_ex(
                 event_loop,
                 img,
                 Some((snap.x, snap.y)),
                 Some(snap.group),
                 false,
-            );
-            if let Some(p) = self.pins.last_mut() {
+             ) else { continue };
+            if let Some(p) = self.pins.iter_mut().find(|p| p.window_id() == id) {
                 p.set_shadow(snap.shadow);
                 p.thumb = snap.thumb;
                 p.set_scale(snap.scale);
@@ -954,6 +947,8 @@ impl App {
         let hist_dir = HistoryFile::dir(&dir);
         let mut hist = SnipHistory::new();
         for meta in file.entries {
+            if !(persistence::numbered(&meta.file, "crop-") ||
+                (self.cfg.history_full_desktop && persistence::numbered(&meta.file, "hist-"))) { continue; }
             let path = hist_dir.join(&meta.file);
             if !path.is_file() {
                 continue;
@@ -964,6 +959,8 @@ impl App {
                 disk: Some(path),
             });
         }
+        let extra = hist.entries.len().saturating_sub(self.cfg.history_max as usize);
+        hist.entries.drain(..extra);
         hist.idx = hist.entries.len();
         if !hist.entries.is_empty() {
             crate::logutil::log(&format!(
@@ -989,7 +986,7 @@ impl App {
         while i < self.pins.len() {
             if self.pins[i].closed {
                 let p = self.pins.remove(i);
-                if !p.destroy {
+                if !p.destroy && !p.private {
                     self.closed.push(
                         ClosedPin {
                             png: encode_png(&p.rendered()),
@@ -1176,7 +1173,7 @@ impl App {
         match action {
             PinMenuAction::Ocr => {
                 if let Some(p) = self.pins.iter_mut().find(|p| p.window_id() == pid) {
-                    let _ = p.take_pending_ocr();
+                    if !p.take_pending_ocr() { return; }
                     p.set_status(Some(tr("Recognizing…")));
                     let img = p.rendered();
                     self.spawn_ocr(pid, img, false);
@@ -1197,70 +1194,13 @@ impl App {
     }
 }
 
-fn persist_history_at(history: &mut SnipHistory, data: &std::path::Path) -> std::io::Result<()> {
-    use std::fs;
-    use std::io::{Error, ErrorKind, Write};
-
-    let dir = HistoryFile::dir(data);
-    fs::create_dir_all(&dir)?;
-    let mut names = Vec::with_capacity(history.entries.len());
-    let mut slot = 0;
-    for entry in &mut history.entries {
-        if let Some(path) = &entry.disk {
-            if path.parent() == Some(dir.as_path()) && path.is_file() {
-                names.push(path.file_name().unwrap().to_string_lossy().into_owned());
-                continue;
-            }
-        }
-        if !entry.resident() {
-            return Err(Error::new(ErrorKind::NotFound, "history image unavailable"));
-        }
-        let png = encode_png(&entry.image);
-        if png.is_empty() {
-            return Err(Error::other("history PNG encoding failed"));
-        }
-        loop {
-            let name = format!("hist-{slot:03}.png");
-            slot += 1;
-            let path = dir.join(&name);
-            match fs::File::create_new(&path) {
-                Ok(mut file) => {
-                    file.write_all(&png)?;
-                    entry.disk = Some(path);
-                    names.push(name);
-                    break;
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    // Publish the new manifest before reclaiming any image used by the old one.
-    let manifest = HistoryFile::path(data);
-    let temp = manifest.with_extension("toml.tmp");
-    fs::write(&temp, history.to_file(&names).to_toml().map_err(Error::other)?)?;
-    fs::rename(temp, manifest)?;
-    for item in fs::read_dir(dir)?.flatten() {
-        let name = item.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let managed = name.strip_prefix("hist-").and_then(|s| s.strip_suffix(".png"))
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
-        if managed && !names.iter().any(|keep| keep == name) {
-            let _ = fs::remove_file(item.path());
-        }
-    }
-    Ok(())
-}
-
 fn encode_png(img: &Raster) -> Vec<u8> {
-    let rgba = image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone());
-    let Some(rgba) = rgba else {
-        return Vec::new();
-    };
+    use image::ImageEncoder;
     let mut buf = Vec::new();
-    let dynimg = image::DynamicImage::ImageRgba8(rgba);
-    let _ = dynimg.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png);
+    if img.width == 0 || img.height == 0 || image::codecs::png::PngEncoder::new(&mut buf)
+        .write_image(&img.pixels, img.width, img.height, image::ExtendedColorType::Rgba8).is_err() {
+        return Vec::new();
+    }
     buf
 }
 
@@ -1289,7 +1229,10 @@ impl App {
                     crate::logutil::error(&format!("autostart: {e}"));
                 }
             }
-            self.restore_session(event_loop);
+            if self.cfg.restore_session && !self.cfg.private_mode { self.restore_session(event_loop); }
+            if data_dir().join("clear-history.request").exists() {
+                self.apply_history_settings();
+            }
             // History PNGs stay on disk until the next F1. Loading them here
             // is how a fresh tray process sat at ~200MB with no overlay.
             self.maybe_run_scheduled_update();
@@ -1495,13 +1438,21 @@ impl App {
                 let result = self.automation_view(event_loop, &action, session_id, image, shapes);
                 let _ = response.send(result);
             }
-            AppEvent::OcrProgress { pin, message } => self.handle_ocr_progress(pin, message),
-            AppEvent::OcrDone { pin, result, translate } => {
-                self.handle_ocr_done(pin, result, translate)
+            AppEvent::OcrProgress { job, pin, message } => {
+                if job.upgrade().is_some() { self.handle_ocr_progress(pin, message); }
             }
-            AppEvent::TranslateDone { pin, result } => self.handle_translate_done(pin, result),
-            AppEvent::SelectionText(result) => self.handle_selection_text(event_loop, result),
-            AppEvent::SelectionTranslation { source, result } => self.handle_selection_translation(event_loop, source, result),
+            AppEvent::OcrDone { job, pin, result, translate } => {
+                if job.upgrade().is_some() { self.handle_ocr_done(pin, result, translate); }
+            }
+            AppEvent::TranslateDone { job, pin, result } => {
+                if job.upgrade().is_some() { self.handle_translate_done(pin, result); }
+            }
+            AppEvent::SelectionText(job, result) => {
+                if job.upgrade().is_some() { self.handle_selection_text(event_loop, result); }
+            }
+            AppEvent::SelectionTranslation { job, source, result } => {
+                if job.upgrade().is_some() { self.handle_selection_translation(event_loop, source, result); }
+            }
         }
     }
 
@@ -1557,6 +1508,11 @@ impl App {
         let mut follow = None;
         if let Some(p) = self.pins.iter_mut().find(|p| p.window_id() == pin) {
             p.finish_ocr();
+            if !p.recognition_current() {
+                p.set_status(None);
+                p.toast(crate::prefs::privacy_label("Image changed. Retry OCR.", "图片已修改，请重新识别。"));
+                return;
+            }
             match result {
                 Ok(page) => {
                     let text = page.text.clone();
@@ -1581,6 +1537,7 @@ impl App {
 
     fn handle_translate_done(&mut self, pin: WindowId, result: Result<String, String>) {
         if let Some(p) = self.pins.iter_mut().find(|p| p.window_id() == pin) {
+            if !p.recognition_current() { p.set_translating(false); return; }
             match result {
                 Ok(text) => p.set_translation(text),
                 Err(err) => {
@@ -1591,24 +1548,22 @@ impl App {
         }
     }
 
-    fn handle_selection_text(&mut self, _event_loop: &ActiveEventLoop, result: Result<String, String>) {
+    fn handle_selection_text(&mut self, event_loop: &ActiveEventLoop, result: Result<String, String>) {
         match result {
-            Ok(text) => self.spawn_selection_translation(text),
-            Err(_) => crate::logutil::error("selection_translate: failed to obtain selected text"),
+            Ok(source) => {
+                let msg = crate::prefs::privacy_label("Translating… Esc to cancel", "正在翻译… 按 Esc 取消");
+                self.translate_popup = TranslatePopup::create(event_loop, source.clone(), msg).ok();
+                if self.translate_popup.is_some() { self.spawn_selection_translation(source); }
+            }
+            Err(e) => {
+                self.translate_popup = TranslatePopup::create(event_loop, String::new(), e).ok();
+            }
         }
     }
 
     fn handle_selection_translation(&mut self, event_loop: &ActiveEventLoop, source: String, result: Result<String, String>) {
-        match result {
-            Ok(text) => {
-                if let Some(popup) = self.translate_popup.as_mut() {
-                    let _ = popup.handle(&WindowEvent::RedrawRequested);
-                } else if let Ok(popup) = TranslatePopup::create(event_loop, source, text) {
-                    self.translate_popup = Some(popup);
-                }
-            }
-            Err(_) => crate::logutil::error("selection_translate: provider request failed"),
-        }
+        let text = result.unwrap_or_else(|_| crate::prefs::privacy_label("Translation failed. F5 to retry.", "翻译失败，按 F5 重试。"));
+        self.translate_popup = TranslatePopup::create(event_loop, source, text).ok();
     }
 
     fn handle_x11_key(&mut self, event_loop: &ActiveEventLoop, keysym: u32, mods: u16, pressed: bool) {
@@ -1624,7 +1579,7 @@ impl App {
 }
 
 impl App {
-    fn handle_aux_window_event(&mut self, id: WindowId, event: &WindowEvent) -> bool {
+    fn handle_aux_window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: &WindowEvent) -> bool {
         if self
             .prefs
             .as_ref()
@@ -1656,8 +1611,20 @@ impl App {
             return true;
         }
         if self.translate_popup.as_ref().map(|w| w.window_id() == id).unwrap_or(false) {
-            let close = self.translate_popup.as_mut().map(|w| w.handle(event)).unwrap_or(false);
-            if close { self.translate_popup = None; }
+            if let WindowEvent::KeyboardInput { event: key, .. } = event {
+                if key.state == ElementState::Pressed && !key.repeat && key.logical_key == Key::Named(NamedKey::F5) {
+                    if let Some(source) = self.translate_popup.as_ref().map(|p| p.source.clone()).filter(|s| !s.is_empty()) {
+                        self.selection_job = Default::default();
+                        self.handle_selection_text(event_loop, Ok(source));
+                    }
+                    return true;
+                }
+            }
+            let close = self.translate_popup.as_mut().is_some_and(|w| w.handle(event));
+            if close {
+                self.selection_job = Default::default();
+                self.translate_popup = None;
+            }
             return true;
         }
         if let Some(cd) = self.snip.countdown.as_mut() {
@@ -1703,7 +1670,7 @@ impl App {
         if let WindowEvent::ModifiersChanged(m) = &event {
             self.mods = m.state();
         }
-        if self.handle_aux_window_event(id, &event) {
+        if self.handle_aux_window_event(event_loop, id, &event) {
             return;
         }
         if self.handle_overlay_window_event(event_loop, id, &event) {
@@ -2025,12 +1992,12 @@ mod history_cache_tests {
         let mut history = SnipHistory::new();
         let entry = |x| HistoryEntry::new(pinshot_core::geom::Rect::new(x, 0.0, 8.0, 8.0), Raster::new(8, 8));
         history.push(entry(0.0), 2);
-        persist_history_at(&mut history, &dir).unwrap();
+        persistence::save_history(&mut history, &dir, false).unwrap();
         let first = history.entries[0].disk.clone().unwrap();
         let bytes = std::fs::read(&first).unwrap();
         history.evict_pixels();
         history.push(entry(1.0), 2);
-        persist_history_at(&mut history, &dir).unwrap();
+        persistence::save_history(&mut history, &dir, false).unwrap();
         let read_manifest = || HistoryFile::from_toml(&std::fs::read_to_string(HistoryFile::path(&dir)).unwrap()).unwrap();
         assert_eq!(read_manifest().entries.len(), 2);
         assert_eq!(std::fs::read(&first).unwrap(), bytes);
@@ -2038,7 +2005,7 @@ mod history_cache_tests {
         assert!(!history.entries[0].resident());
         history.evict_pixels();
         history.push(entry(2.0), 2);
-        persist_history_at(&mut history, &dir).unwrap();
+        persistence::save_history(&mut history, &dir, false).unwrap();
         assert!(!first.exists());
         assert_eq!(read_manifest().entries.len(), 2);
         assert!(history.entries.iter().all(|e| e.disk.as_ref().unwrap().is_file()));

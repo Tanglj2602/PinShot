@@ -15,7 +15,7 @@ use crate::draw::{fill_rect, present, UiTheme};
 pub struct TranslatePopup {
     window: Rc<Window>,
     surface: Surface<Rc<Window>, Rc<Window>>,
-    source: String,
+    pub(crate) source: String,
     translated: String,
     cursor: Point,
     theme: UiTheme,
@@ -59,9 +59,9 @@ impl TranslatePopup {
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => return true,
             WindowEvent::CloseRequested => return true,
             WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::Resized(_) => self.window.request_redraw(),
             _ => {}
         }
-        self.window.request_redraw();
         false
     }
 

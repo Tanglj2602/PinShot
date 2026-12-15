@@ -22,3 +22,6 @@ mod tests {
         assert!(list_models(&settings).is_err());
     }
 }
+pub fn translate_job(_: &std::sync::Weak<()>, settings: &pinshot_core::config::TranslateSettings, lang: &str, text: &str) -> Result<String, String> {
+    translate_with(settings, lang, text)
+}

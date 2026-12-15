@@ -36,7 +36,7 @@ pub fn translate_with(
     ui_lang: &str,
     text: &str,
 ) -> Result<String, String> {
-    translate_with_opts(settings, ui_lang, text, true)
+    translate_with_opts(settings, ui_lang, text, settings.edge_fallback)
 }
 
 pub fn list_models(settings: &TranslateSettings) -> Result<Vec<String>, String> {
@@ -72,6 +72,15 @@ pub fn translate_with_opts(
     text: &str,
     fallback: bool,
 ) -> Result<String, String> {
+    run(settings, ui_lang, text, fallback, || true)
+}
+
+pub fn translate_job(job: &std::sync::Weak<()>, settings: &TranslateSettings, ui_lang: &str, text: &str) -> Result<String, String> {
+    run(settings, ui_lang, text, settings.edge_fallback, || job.upgrade().is_some())
+}
+
+fn run(settings: &TranslateSettings, ui_lang: &str, text: &str, fallback: bool, active: impl Fn() -> bool) -> Result<String, String> {
+    if !active() { return Err("Cancelled".into()); }
     let configured = target_for(settings, ui_lang);
     let started = std::time::Instant::now();
     let to = effective_target(text, &configured);
@@ -87,7 +96,7 @@ pub fn translate_with_opts(
             crate::logutil::ms("translate: request", started);
             Ok(s)
         },
-        Err(e) if fallback && settings.normalized_provider() != "edge" => {
+        Err(e) if fallback && active() && settings.normalized_provider() != "edge" => {
             // Provider errors may echo credentials or source text. Keep them
             // for the UI result, but never persist the raw response.
             crate::logutil::error("translate: primary request failed; trying Edge fallback");
@@ -370,6 +379,7 @@ mod tests {
             model: "gpt-4o-mini".into(),
             target: "en".into(),
             proxy: String::new(),
+            edge_fallback: false,
         };
         let out = translate_with(&settings, "zh_CN", "你好").unwrap();
         assert_eq!(out, "Hello from mock");
@@ -398,11 +408,19 @@ mod tests {
             model: "gpt-4o-mini".into(),
             target: "en".into(),
             proxy: String::new(),
+            edge_fallback: false,
         };
-        let err = translate_with_opts(&settings, "en", "hello", false).unwrap_err();
+        let err = translate_with(&settings, "en", "hello").unwrap_err();
         let _ = h.join();
         assert!(!err.contains("sk-test-secret-key-xyz"), "leaked key: {err}");
         assert!(err.contains("***") || err.contains("Invalid") || err.contains("Incorrect"));
+    }
+
+    #[test]
+    fn cancelled_job_stops_before_provider_or_fallback() {
+        let job = std::sync::Weak::new();
+        let settings = TranslateSettings { edge_fallback: true, ..Default::default() };
+        assert_eq!(translate_job(&job, &settings, "en", "unused"), Err("Cancelled".into()));
     }
 
     #[test]
@@ -426,6 +444,7 @@ mod tests {
             model: String::new(),
             target: "en".into(),
             proxy: String::new(),
+            edge_fallback: false,
         };
         let out = translate_with(&settings, "zh_CN", "你好").unwrap();
         assert_eq!(out, "Hello DeepL");

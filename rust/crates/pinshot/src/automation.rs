@@ -540,14 +540,15 @@ mod tests {
         let mut state = Automation::default();
         let mut image = Raster::new(64, 64);
         image.force_opaque();
-        state.documents.insert(1, Document { image, origin: (0, 0), backend: "test".into(), shapes: Vec::new(), shown: false, busy: false });
-        state.execute(&json!({"op":"annotate","session_id":1,"annotation":{"kind":"rect","points":[{"x":5,"y":5},{"x":35,"y":35}],"width":3}})).unwrap();
-        state.execute(&json!({"op":"save","session_id":1,"path":output})).unwrap();
+        let session = fresh_id();
+        state.documents.insert(session, Document { image, origin: (0, 0), backend: "test".into(), shapes: Vec::new(), shown: false, busy: false });
+        state.execute(&json!({"op":"annotate","session_id":session,"annotation":{"kind":"rect","points":[{"x":5,"y":5},{"x":35,"y":35}],"width":3}})).unwrap();
+        state.execute(&json!({"op":"save","session_id":session,"path":output})).unwrap();
         let saved = std::fs::read(&output).unwrap();
         let decoded = image::load_from_memory(&saved).unwrap().to_rgba8();
         assert_eq!(decoded.dimensions(), (64, 64));
         assert!(decoded.pixels().any(|p| p.0[0] > 100 && p.0[1] < 50));
-        assert!(state.execute(&json!({"op":"save","session_id":1,"path":output})).is_err());
+        assert!(state.execute(&json!({"op":"save","session_id":session,"path":output})).is_err());
         assert_eq!(std::fs::read(&output).unwrap(), saved);
         std::fs::remove_file(output).unwrap();
         std::fs::remove_dir(directory).unwrap();
@@ -561,14 +562,15 @@ mod tests {
         let mut state = Automation::default();
         let mut image = Raster::new(1000, 500);
         image.force_opaque();
-        state.documents.insert(1, Document { image, origin: (0, 0), backend: "test".into(), shapes: Vec::new(), shown: false, busy: false });
-        let preview = state.execute(&json!({"op":"preview","session_id":1,"path":directory.join("p.png"),"max_side":400})).unwrap();
+        let session = fresh_id();
+        state.documents.insert(session, Document { image, origin: (0, 0), backend: "test".into(), shapes: Vec::new(), shown: false, busy: false });
+        let preview = state.execute(&json!({"op":"preview","session_id":session,"path":directory.join("p.png"),"max_side":400})).unwrap();
         assert_eq!((preview["width"].as_u64(), preview["height"].as_u64()), (Some(400), Some(200)));
         assert_eq!((preview["source_width"].as_u64(), preview["source_height"].as_u64()), (Some(1000), Some(500)));
         assert_eq!(image::image_dimensions(directory.join("p.png")).unwrap(), (400, 200));
-        let saved = state.execute(&json!({"op":"save","session_id":1,"path":directory.join("s.png"),"max_side":400})).unwrap();
+        let saved = state.execute(&json!({"op":"save","session_id":session,"path":directory.join("s.png"),"max_side":400})).unwrap();
         assert_eq!(saved["width"].as_u64(), Some(1000));
-        assert!(state.execute(&json!({"op":"preview","session_id":1,"path":directory.join("x.png"),"max_side":10})).is_err());
+        assert!(state.execute(&json!({"op":"preview","session_id":session,"path":directory.join("x.png"),"max_side":10})).is_err());
         assert!(!directory.join("x.png").exists());
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -576,14 +578,15 @@ mod tests {
     #[test]
     fn document_lifecycle_and_annotation_validation() {
         let mut state = Automation::default();
-        state.documents.insert(1, Document { image: Raster::new(100, 100), origin: (-100, 0), backend: "test".into(), shapes: Vec::new(), shown: false, busy: false });
-        assert!(state.execute(&json!({"op":"annotate","session_id":1,"annotation":{"kind":"rect","points":[{"x":1,"y":1},{"x":50,"y":50}]}})).is_ok());
-        assert_eq!(state.documents[&1].shapes.len(), 1);
-        assert!(state.execute(&json!({"op":"annotate","session_id":1,"annotation":{"kind":"text","text":"hello","points":[{"x":200,"y":1}]}})).is_err());
-        assert_eq!(state.documents[&1].shapes.len(), 1);
-        assert!(state.execute(&json!({"op":"remove","session_id":1,"annotation_id":state.documents[&1].shapes[0].0})).is_ok());
-        assert!(state.execute(&json!({"op":"close","session_id":1})).is_ok());
+        let session = fresh_id();
+        state.documents.insert(session, Document { image: Raster::new(100, 100), origin: (-100, 0), backend: "test".into(), shapes: Vec::new(), shown: false, busy: false });
+        assert!(state.execute(&json!({"op":"annotate","session_id":session,"annotation":{"kind":"rect","points":[{"x":1,"y":1},{"x":50,"y":50}]}})).is_ok());
+        assert_eq!(state.documents[&session].shapes.len(), 1);
+        assert!(state.execute(&json!({"op":"annotate","session_id":session,"annotation":{"kind":"text","text":"hello","points":[{"x":200,"y":1}]}})).is_err());
+        assert_eq!(state.documents[&session].shapes.len(), 1);
+        assert!(state.execute(&json!({"op":"remove","session_id":session,"annotation_id":state.documents[&session].shapes[0].0})).is_ok());
+        assert!(state.execute(&json!({"op":"close","session_id":session})).is_ok());
         assert!(state.documents.is_empty());
-        assert!(state.execute(&json!({"op":"preview","session_id":1,"path":"x.png"})).is_err());
+        assert!(state.execute(&json!({"op":"preview","session_id":session,"path":"x.png"})).is_err());
     }
 }

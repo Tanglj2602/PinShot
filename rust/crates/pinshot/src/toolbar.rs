@@ -164,6 +164,8 @@ pub struct TbExtra {
 
 #[derive(Clone, Debug)]
 pub struct Toolbar {
+    pub can_undo: bool,
+    pub can_redo: bool,
     pub bar: Rect,
     pub panel: Option<Rect>,
     pub buttons: Vec<TbButton>,
@@ -197,6 +199,48 @@ const CELL: f32 = 30.0;
 const PAD: f32 = 6.0;
 const GAP: f32 = 4.0;
 const SEP: f32 = 12.0;
+pub const PIN_BAR_WIDTH: u32 = (2.0 * PAD + 16.0 * CELL + 14.0 * GAP + SEP) as u32;
+
+/// Shared by the overlay and pin after text input has had first refusal.
+pub fn edit_key(ann: &mut Annotator, key: &winit::keyboard::Key, ctrl: bool, shift: bool) -> bool {
+    use winit::keyboard::{Key, NamedKey};
+    if ann.live.is_some() || ann.is_selecting() || ann.text_edit.is_some() {
+        return false;
+    }
+    let step = if shift { 10.0 } else { 1.0 };
+    match key {
+        Key::Character(c) if ctrl => match c.to_ascii_lowercase().as_str() {
+            "d" => return ann.offset_selected(8.0, 8.0, true),
+            "z" if !shift => { ann.undo(); }
+            "y" | "z" => { ann.redo(); }
+            _ => return false,
+        },
+        Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+            "v" => ann.set_tool(Some(Tool::Select)),
+            "m" => ann.set_tool(Some(Tool::Mosaic)),
+            "p" => ann.set_tool(Some(Tool::Pen)),
+            "l" => ann.set_tool(Some(Tool::Line)),
+            "n" => ann.set_tool(Some(Tool::Number)),
+            "t" => ann.set_tool(Some(Tool::Text)),
+            "[" | "1" if ann.tool.is_some() => { ann.adjust_width(-1); }
+            "]" | "2" if ann.tool.is_some() => { ann.adjust_width(1); }
+            _ => return false,
+        },
+        Key::Named(NamedKey::Delete) if ann.selected.is_some() => return ann.delete_selected(),
+        Key::Named(k) if ann.tool == Some(Tool::Select) && !ctrl => {
+            let (x, y) = match k {
+                NamedKey::ArrowLeft => (-step, 0.0),
+                NamedKey::ArrowRight => (step, 0.0),
+                NamedKey::ArrowUp => (0.0, -step),
+                NamedKey::ArrowDown => (0.0, step),
+                _ => return false,
+            };
+            return ann.offset_selected(x, y, false);
+        }
+        _ => return false,
+    }
+    true
+}
 
 fn font_menu_width(available: f32) -> f32 {
     let longest = pinshot_core::font::available_families()
@@ -240,6 +284,7 @@ impl Toolbar {
     ) -> Self {
         let shape_icon = IconKind::RoundRect;
         let tools = [
+            (IconKind::Select, TbAction::Tool(Tool::Select), "Select (V)"),
             (shape_icon, TbAction::Shape, "Rectangle / Ellipse"),
             (IconKind::Pen, TbAction::Tool(Tool::Pen), "Brush"),
             (IconKind::LineGroup, TbAction::LineStroke, "Line / Arrow"),
@@ -333,8 +378,8 @@ impl Toolbar {
         let mut swatches = Vec::new();
         let mut extras = Vec::new();
         let mut seps: Vec<Rect> = Vec::new();
-        let width_minus = Rect::EMPTY;
-        let width_plus = Rect::EMPTY;
+        let mut width_minus = Rect::EMPTY;
+        let mut width_plus = Rect::EMPTY;
         let mut width_label = Rect::EMPTY;
         let mut custom_color = Rect::EMPTY;
         let mut slider = Rect::EMPTY;
@@ -350,21 +395,16 @@ impl Toolbar {
             }
             let chip_y = py + 4.0;
             let mut chip_x = 6.0;
-            let show_width = matches!(
-                active,
-                Some(
-                    Tool::Rect
-                        | Tool::Ellipse
-                        | Tool::Line
-                        | Tool::Pen
-                        | Tool::Number
-                )
-            );
-            if show_width {
-                let ww = 26.0;
-                width_label = Rect::new(chip_x, chip_y, ww, 24.0);
-                chip_x += ww + 4.0;
+            width_minus = Rect::new(chip_x, chip_y, 22.0, 24.0);
+            chip_x += 24.0;
+            if !matches!(active, Some(Tool::Marker | Tool::Eraser | Tool::Mosaic)) {
+                width_label = Rect::new(chip_x, chip_y, 32.0, 24.0);
+                chip_x += 34.0;
+                width_plus = Rect::new(chip_x, chip_y, 22.0, 24.0);
+                chip_x += 24.0;
                 push_sep(&mut seps, &mut chip_x, chip_y);
+            } else {
+                width_plus = Rect::new(chip_x + if active == Some(Tool::Mosaic) { 30.0 } else { 28.0 }, chip_y, 22.0, 24.0);
             }
             if let Some(st) = style {
                 match active {
@@ -432,6 +472,7 @@ impl Toolbar {
                             st.width,
                             st.mode == DrawMode::Brush,
                         );
+                    chip_x += 24.0;
                         push_icon(
                             &mut extras,
                             &mut chip_x,
@@ -450,6 +491,7 @@ impl Toolbar {
                             st.width,
                             st.mode == DrawMode::Brush,
                         );
+                    chip_x += 24.0;
                         push_icon(
                             &mut extras,
                             &mut chip_x,
@@ -459,24 +501,13 @@ impl Toolbar {
                             st.mode == DrawMode::Rect,
                         );
                         push_sep(&mut seps, &mut chip_x, chip_y);
-                        push_icon(
-                            &mut extras,
-                            &mut chip_x,
-                            chip_y,
-                            match st.effect {
-                                Effect::Mosaic => IconKind::Mosaic,
-                                Effect::Blur => IconKind::Blur,
-                            },
-                            TbAction::SetEffect(match st.effect {
-                                Effect::Mosaic => Effect::Blur,
-                                Effect::Blur => Effect::Mosaic,
-                            }),
-                            true,
-                        );
+                    for (effect, icon) in [(Effect::Mosaic, IconKind::Mosaic), (Effect::Blur, IconKind::Blur)] {
+                        push_icon(&mut extras, &mut chip_x, chip_y, icon, TbAction::SetEffect(effect), st.effect == effect);
+                    }
                         push_sep(&mut seps, &mut chip_x, chip_y);
                         slider = Rect::new(chip_x, chip_y + 6.0, 72.0, 12.0);
                         slider_max = 30;
-                        chip_x += 80.0;
+                    chip_x += 108.0;
                     }
                     Some(Tool::Text) => {
                         push_icon(
@@ -504,28 +535,18 @@ impl Toolbar {
                             st.outline,
                         );
                         let family = if st.family.is_empty() { tr("Default") } else { st.family.clone() };
-                        let label = format!("{}  {}", family, st.font_size.max(8));
+                    let label = format!("{}  {}", family, st.font_size.max(8));
                         push_combo(
                             &mut extras,
                             &mut chip_x,
                             chip_y,
-                             font_menu_width(overlay.w),
+                             font_menu_width(overlay.w).min((overlay.w - 390.0).max(90.0)),
                             label,
                             None,
                             TbAction::ToggleFontMenu,
                         );
                     }
                     Some(Tool::Number) => {
-                        // Numbered markers use the same size control as the
-                        // marker tool; the mode toggle is intentionally not
-                        // shown because a number is always a point marker.
-                        push_size_chip(
-                            &mut extras,
-                            &mut chip_x,
-                            chip_y,
-                            26.0,
-                            st.width,
-                        );
                         push_icon(
                             &mut extras,
                             &mut chip_x,
@@ -577,6 +598,8 @@ impl Toolbar {
                 }
             };
             shift(&mut width_label);
+            shift(&mut width_minus);
+            shift(&mut width_plus);
             shift(&mut custom_color);
             shift(&mut slider);
             for extra in &mut extras {
@@ -591,6 +614,8 @@ impl Toolbar {
             panel = Some(Rect::new(px, py, pw, ph));
         }
         Self {
+            can_undo: false,
+            can_redo: false,
             bar,
             panel,
             buttons,
@@ -648,6 +673,8 @@ impl Toolbar {
             cx += CELL + GAP;
         }
         Self {
+            can_undo: false,
+            can_redo: false,
             bar,
             panel: None,
             buttons,
@@ -759,6 +786,22 @@ impl Toolbar {
         Some(((top - track.y) / (track.h - thumb.h).max(1.0) * max as f32).round() as usize)
     }
 
+    pub fn sync(&mut self, ann: &Annotator) {
+        self.can_undo = ann.can_undo();
+        self.can_redo = ann.can_redo();
+        if ann.tool == Some(Tool::Select) {
+            for b in &mut self.buttons {
+                b.checked = b.action == TbAction::Tool(Tool::Select);
+            }
+        }
+        self.set_width_value(ann.option_width());
+    }
+
+    pub fn strength_at(&self, x: f32) -> i32 {
+        let t = ((x - self.slider.x) / self.slider.w.max(1.0)).clamp(0.0, 1.0);
+        self.slider_min + (t * (self.slider_max - self.slider_min) as f32).round() as i32
+    }
+
     pub fn set_width_value(&mut self, w: i32) {
         self.width_value = w;
     }
@@ -806,11 +849,8 @@ impl Toolbar {
                 return None;
             }
         }
-        if !self.slider.is_empty() && self.slider.contains(p) {
-            let t = ((p.x - self.slider.x) / self.slider.w.max(1.0)).clamp(0.0, 1.0);
-            let span = (self.slider_max - self.slider_min) as f32;
-            let v = self.slider_min + (t * span).round() as i32;
-            return Some(TbAction::StrengthSet(v));
+        if !self.slider.is_empty() && self.slider.inflated(5.0).contains(p) {
+            return Some(TbAction::StrengthSet(self.strength_at(p.x)));
         }
         if self.width_minus.contains(p) {
             return Some(TbAction::Width(-1));
@@ -828,6 +868,11 @@ impl Toolbar {
         }
         for (r, _, i) in &self.swatches {
             if r.contains(p) {
+                return Some(TbAction::Color(*i));
+            }
+        }
+        for (r, _, i) in &self.swatches {
+            if r.inflated(1.0).contains(p) {
                 return Some(TbAction::Color(*i));
             }
         }
@@ -853,18 +898,6 @@ fn push_brush_chip(extras: &mut Vec<TbExtra>, x: &mut f32, y: f32, w: f32, value
         action: TbAction::SetMode(DrawMode::Brush),
         label: String::new(),
         checked,
-        icon: None,
-        kind: ExtraKind::BrushSize(value),
-    });
-    *x += w + 2.0;
-}
-
-fn push_size_chip(extras: &mut Vec<TbExtra>, x: &mut f32, y: f32, w: f32, value: i32) {
-    extras.push(TbExtra {
-        rect: Rect::new(*x, y, w, 24.0),
-        action: TbAction::Width(0),
-        label: String::new(),
-        checked: true,
         icon: None,
         kind: ExtraKind::BrushSize(value),
     });

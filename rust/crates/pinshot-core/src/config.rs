@@ -35,6 +35,9 @@ pub struct Config {
     pub image_quality: u8,
     pub snip_delay: u32,
     pub history_max: u32,
+    pub history_full_desktop: bool,
+    pub restore_session: bool,
+    pub private_mode: bool,
     pub closed_pins_max: u32,
     pub theme: String,
     pub dim_alpha: u8,
@@ -81,6 +84,9 @@ impl Default for Config {
             image_quality: 92,
             snip_delay: 0,
             history_max: 10,
+            history_full_desktop: false,
+            restore_session: true,
+            private_mode: false,
             closed_pins_max: 10,
             theme: "system".into(),
             dim_alpha: 160,
@@ -102,6 +108,7 @@ pub struct TranslateSettings {
     /// OpenAI preset (`openai` / `deepseek` /
     /// `baidu`), `deepl`, or `edge` (free fallback).
     pub provider: String,
+    pub edge_fallback: bool,
     pub api_url: String,
     pub api_key: String,
     #[serde(default)]
@@ -117,6 +124,7 @@ impl Default for TranslateSettings {
     fn default() -> Self {
         Self {
             provider: "openai".into(),
+            edge_fallback: false,
             api_url: crate::translate::OPENAI_URL_DEFAULT.into(),
             api_key: String::new(),
             app_id: String::new(),
@@ -190,7 +198,7 @@ impl Config {
             self.dblclick_pin_action = "close".into();
         }
         self.image_quality = self.image_quality.clamp(1, 100);
-        self.history_max = self.history_max.max(1);
+        self.history_max = self.history_max.min(50);
         self.closed_pins_max = self.closed_pins_max.max(1);
         self.dim_alpha = self.dim_alpha.min(200);
         // v1 overlay hardcoded 110, which is too light vs 参考工具 and makes
@@ -496,7 +504,7 @@ mod tests {
         c.dblclick_pin_action = "explode".into();
         c = c.validate();
         assert_eq!(c.image_quality, 1);
-        assert_eq!(c.history_max, 1);
+        assert_eq!(c.history_max, 0);
         assert_eq!(c.dblclick_pin_action, "close");
     }
 
@@ -522,6 +530,18 @@ mod tests {
     #[test]
     fn bad_toml_errors() {
         assert!(Config::from_toml("language = [").is_err());
+    }
+
+    #[test]
+    fn legacy_config_defaults_to_selection_only_and_no_external_fallback() {
+        let cfg: Config = toml::from_str("history_max = 10\n[translate]\nprovider = 'openai'").unwrap();
+        assert!(!cfg.history_full_desktop);
+        assert!(!cfg.translate.edge_fallback);
+        assert!(cfg.restore_session);
+        let cfg: Config = toml::from_str("private_mode = true\nhistory_max = 0").unwrap();
+        let cfg = cfg.validate();
+        assert!(cfg.private_mode);
+        assert_eq!(cfg.history_max, 0);
     }
 
     #[test]

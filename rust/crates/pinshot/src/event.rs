@@ -27,20 +27,23 @@ pub enum AppEvent {
     },
     OcrDone {
         pin: WindowId,
+        job: std::sync::Weak<()>,
         result: Result<OcrPage, String>,
         translate: bool,
     },
     OcrProgress {
         pin: WindowId,
+        job: std::sync::Weak<()>,
         message: String,
     },
     TranslateDone {
         pin: WindowId,
+        job: std::sync::Weak<()>,
         result: Result<String, String>,
     },
     #[cfg_attr(not(windows), allow(dead_code))]
-    SelectionText(Result<String, String>),
-    SelectionTranslation { source: String, result: Result<String, String> },
+    SelectionText(std::sync::Weak<()>, Result<String, String>),
+    SelectionTranslation { job: std::sync::Weak<()>, source: String, result: Result<String, String> },
     OpenPrefs,
     UpdateCheckDone(Result<UpdateOutcome, String>),
     X11Key {
