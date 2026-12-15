@@ -1341,10 +1341,14 @@ impl Overlay {
                     self.mark_dirty();
                     return;
                 }
-                    if tb.contains(pt) { return; }
-                if let Some(a) = tb.hit(pt) {
-                    self.apply_tb(a);
-                    return;
+                use crate::toolbar::PressTarget;
+                match tb.press_target(pt) {
+                    PressTarget::Action(a) => {
+                        self.apply_tb(a);
+                        return;
+                    }
+                    PressTarget::Background => return,
+                    PressTarget::Canvas => {}
                 }
             }
             if self.line_menu_open || self.font_menu_open {

@@ -806,6 +806,16 @@ impl Toolbar {
         self.width_value = w;
     }
 
+    pub fn press_target(&self, p: Point) -> PressTarget {
+        if let Some(action) = self.hit(p) {
+            PressTarget::Action(action)
+        } else if self.contains(p) {
+            PressTarget::Background
+        } else {
+            PressTarget::Canvas
+        }
+    }
+
     pub fn contains(&self, p: Point) -> bool {
         if !self.visible {
             return false;
@@ -889,6 +899,39 @@ impl Toolbar {
             .iter()
             .find(|b| b.action == want)
             .map(|b| b.rect.center())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PressTarget {
+    Action(TbAction),
+    Background,
+    Canvas,
+}
+
+#[test]
+fn drawing_buttons_override_toolbar_background_after_select() {
+    let mut ann = Annotator::new();
+    let mut arrow = ArrowKind::None;
+    let mut ellipse = false;
+    for pin in [false, true] {
+        let tb = Toolbar::layout_ex(Rect::new(50., 50., 700., 300.),
+            Rect::new(0., 0., 1000., 700.), Some(Tool::Select), arrow, pin, None);
+        assert_eq!(tb.press_target(Point::new(200., 200.)), PressTarget::Canvas);
+        assert_eq!(tb.press_target(Point::new(tb.bar.x + 1., tb.bar.y + 1.)), PressTarget::Background);
+        for tool in [Tool::Pen, Tool::Text, Tool::Marker, Tool::Mosaic, Tool::Number, Tool::Eraser, Tool::Rect, Tool::Line] {
+            ann.set_tool(Some(Tool::Select));
+            let action = match tool {
+                Tool::Rect => TbAction::Shape,
+                Tool::Line => TbAction::LineStroke,
+                _ => TbAction::Tool(tool),
+            };
+            let PressTarget::Action(hit) = tb.press_target(tb.button_center(action).unwrap()) else {
+                panic!("toolbar swallowed {tool:?}");
+            };
+            toggle_tool(&mut ann, &mut arrow, &mut ellipse, hit);
+            assert_eq!(ann.tool, Some(tool));
+        }
     }
 }
 

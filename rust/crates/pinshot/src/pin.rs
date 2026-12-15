@@ -1234,12 +1234,16 @@ impl PinWin {
                 if *state == ElementState::Pressed {
                     if self.annotating {
                         if let Some(tb) = &self.toolbar {
-                            if let Some(a) = tb.hit(p) {
-                            self.slider_drag = matches!(a, TbAction::StrengthSet(_));
-                                self.apply_tb(a);
-                                return;
+                            use crate::toolbar::PressTarget;
+                            match tb.press_target(p) {
+                                PressTarget::Action(a) => {
+                                    self.slider_drag = matches!(a, TbAction::StrengthSet(_));
+                                    self.apply_tb(a);
+                                    return;
+                                }
+                                PressTarget::Background => return,
+                                PressTarget::Canvas => {}
                             }
-                            if tb.contains(p) { return; }
                         }
                         if self.line_menu_open || self.font_menu_open {
                             self.line_menu_open = false;
