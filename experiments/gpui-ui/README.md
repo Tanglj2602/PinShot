@@ -1,10 +1,13 @@
 # PinShot GPUI migration preview
 
-Standalone experimental Windows preferences frontend. It reads existing configuration without writing it and has functional navigation, with General/Interface read-only previews. Other pages are explicitly placeholders. It does not replace the production settings process yet.
+Independent experimental Windows preferences frontend using official GPUI 0.3.0. General, Interface, Snip, Paste, Output and Privacy have editable controls; About shows the core version. Chinese and English navigation, light/dark palettes, revert and save-preview are implemented. System theme detection, hotkeys, translation, update and production apply/IPC are not migrated.
+
+The preview reads the production configuration only when no preview file exists and writes changes exclusively to gpui-preview.toml in the existing configuration directory. It does not apply changes to the running tray or replace the production settings process. The preview file can contain existing configuration credentials; keep it private and never attach it to bug reports.
 
 Run on Windows with current stable Rust, MSVC and Windows SDK:
+
 ```powershell
 cargo run --manifest-path experiments/gpui-ui/Cargo.toml
 ```
 
-The independent workspace avoids changing the existing production Cargo.lock or loading GPUI into the screenshot/tray process. Before integration: verify GPUI dependency resolution and Windows build, add real settings controls and existing validation/IPC/apply semantics, test CJK/IME/DPI and close-process resource release. Then migrate toolbars without changing DXGI capture or annotation export. Keep Lite Windows 10 1809 compatibility via native fallback until validated. Do not ship this preview as a replacement for the current settings window.
+The separate workspace keeps the production lockfile and tray process unchanged. Validate dependencies, build and Windows interaction before integration; preserve existing config validation, conflict detection, IPC and privacy semantics. Keep the Lite native fallback until Windows 10 1809 compatibility is validated. Do not ship the experimental binary as production settings.
