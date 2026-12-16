@@ -89,7 +89,7 @@ fn main() {
             |_, cx| cx.new(|_| {
                 let draft = Config::load_from(&config::config_dir().join("gpui-preview.toml")).or_else(|_| config::load()).unwrap_or_default();
                 Preferences { saved: draft.clone(), draft, tab: 0, status: String::new() }
-            })).expect("open PinShot GPUI preview");
+            })).detach_and_log_err(cx);
         cx.activate(true);
     });
 }
