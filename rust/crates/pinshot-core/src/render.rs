@@ -124,8 +124,17 @@ fn cached_effect(base: &Raster, sh: &Shape) -> Arc<Raster> {
             return Arc::clone(image);
         }
         let image = Arc::new(apply_effect_region(base, sh));
-        // Bound memory while retaining both effects and recently used sizes.
-        if cache.effects.len() >= 4 {
+        // Keep at least the most recent effect for interactive large-screen strokes.
+        // Budget includes the cloned base and retained effect pixel buffers.
+        const EFFECT_CACHE_BUDGET: usize = 96 * 1024 * 1024;
+        let base_bytes = base.pixels.capacity();
+        let incoming = image.pixels.capacity();
+        while !cache.effects.is_empty()
+            && (cache.effects.len() >= 4
+                || cache.effects.iter().fold(base_bytes.saturating_add(incoming), |bytes, (_, _, raster)| {
+                    bytes.saturating_add(raster.pixels.capacity())
+                }) > EFFECT_CACHE_BUDGET)
+        {
             cache.effects.remove(0);
         }
         cache.effects.push((sh.style.effect, size, Arc::clone(&image)));
@@ -304,7 +313,7 @@ fn with_composed<T>(base: &Raster, shapes: &[Shape], read: impl FnOnce(&Raster) 
         // A completed live stroke is already flattened. Promote that frame
         // when the next stroke starts instead of replaying the old stroke.
         if same_base && prefix == cache.last_shapes && cache.last_frame.is_some() {
-            cache.frame = cache.last_frame.clone();
+            cache.frame = cache.last_frame.take();
             cache.shapes = prefix.to_vec();
         }
         if !same_base || !prefix.starts_with(&cache.shapes) || cache.frame.is_none() {
@@ -318,6 +327,9 @@ fn with_composed<T>(base: &Raster, shapes: &[Shape], read: impl FnOnce(&Raster) 
             cache.frame = Some(compose_onto(base, &prefix[old_len..], frame));
             cache.shapes = prefix.to_vec();
         }
+        // Drop the obsolete preview before allocating its replacement.
+        // The committed prefix remains available for incremental rendering.
+        cache.last_frame = None;
         let out = compose_onto(base, &shapes[prefix_len..], cache.frame.as_ref().unwrap().clone());
         cache.last_shapes = shapes.to_vec();
         read(cache.last_frame.insert(out))
