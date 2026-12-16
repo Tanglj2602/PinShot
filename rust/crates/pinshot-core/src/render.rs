@@ -124,8 +124,17 @@ fn cached_effect(base: &Raster, sh: &Shape) -> Arc<Raster> {
             return Arc::clone(image);
         }
         let image = Arc::new(apply_effect_region(base, sh));
-        // Bound memory while retaining both effects and recently used sizes.
-        if cache.effects.len() >= 4 {
+        // Keep at least the most recent effect for interactive large-screen strokes.
+        // Budget includes the cloned base and retained effect pixel buffers.
+        const EFFECT_CACHE_BUDGET: usize = 96 * 1024 * 1024;
+        let base_bytes = base.pixels.capacity();
+        let incoming = image.pixels.capacity();
+        while !cache.effects.is_empty()
+            && (cache.effects.len() >= 4
+                || cache.effects.iter().fold(base_bytes.saturating_add(incoming), |bytes, (_, _, raster)| {
+                    bytes.saturating_add(raster.pixels.capacity())
+                }) > EFFECT_CACHE_BUDGET)
+        {
             cache.effects.remove(0);
         }
         cache.effects.push((sh.style.effect, size, Arc::clone(&image)));
