@@ -116,6 +116,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         dxgi_prefetched: false,
         #[cfg(windows)]
         dxgi_prefetch_at: Some(Instant::now() + Duration::from_millis(500)),
+        #[cfg(windows)]
+        dxgi_idle_at: None,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
@@ -232,6 +234,8 @@ struct App {
     dxgi_prefetched: bool,
     #[cfg(windows)]
     dxgi_prefetch_at: Option<Instant>,
+    #[cfg(windows)]
+    dxgi_idle_at: Option<Instant>,
 }
 
 impl App {
@@ -393,6 +397,8 @@ impl App {
         if self.snip_phase != SnipPhase::Idle {
             return;
         }
+        #[cfg(windows)]
+        { self.dxgi_idle_at = None; }
         self.snip.translate_next = translate;
         let delay = self.cfg.snip_delay;
         if delay > 0 {
@@ -517,6 +523,10 @@ impl App {
                 self.snip_phase = SnipPhase::Idle;
             }
         }
+        #[cfg(windows)]
+        if self.snip_phase == SnipPhase::Idle {
+            self.dxgi_idle_at = Some(Instant::now() + Duration::from_secs(15));
+        }
         crate::logutil::ms("begin_snip total", t0);
     }
 
@@ -625,6 +635,8 @@ impl App {
             crate::logutil::log("resnip: wait 150ms for overlay to leave the DXGI frame");
             self.request_snip(event_loop, false);
         } else {
+            #[cfg(windows)]
+            { self.dxgi_idle_at = Some(Instant::now() + Duration::from_secs(15)); }
             self.restore_fallback_if_needed();
             if let Some(tray) = &self.tray {
                 tray.show_icon();
@@ -1532,7 +1544,9 @@ impl App {
             self.spawn_translate(pin, text);
         }
         #[cfg(windows)]
-        crate::capture::Capture::release_idle();
+        if self.snip_phase == SnipPhase::Idle {
+            self.dxgi_idle_at = Some(Instant::now() + Duration::from_secs(15));
+        }
     }
 
     fn handle_translate_done(&mut self, pin: WindowId, result: Result<String, String>) {
@@ -1827,6 +1841,8 @@ impl App {
         self.pump_overlay_and_schedule_wake(event_loop);
         self.maintain_windows(event_loop);
         crate::cursor::flush(event_loop);
+        #[cfg(windows)]
+        self.reap_idle_dxgi(event_loop);
     }
 
 }
@@ -1889,11 +1905,30 @@ impl App {
         if crate::capture::Capture::prefetch() {
             self.dxgi_prefetched = true;
             self.dxgi_prefetch_at = None;
+            if self.snip_phase == SnipPhase::Idle {
+                self.dxgi_idle_at = Some(Instant::now() + Duration::from_secs(15));
+            }
         } else {
             // Locked desktops reject DuplicateOutput; retry after unlock.
             let next = Instant::now() + Duration::from_secs(2);
             self.dxgi_prefetch_at = Some(next);
             event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        }
+    }
+
+    #[cfg(windows)]
+    fn reap_idle_dxgi(&mut self, event_loop: &ActiveEventLoop) {
+        if self.snip_phase != SnipPhase::Idle { return; }
+        let Some(at) = self.dxgi_idle_at else { return; };
+        if Instant::now() >= at {
+            self.dxgi_idle_at = None;
+            crate::capture::Capture::release_idle();
+        } else {
+            match event_loop.control_flow() {
+                ControlFlow::Poll => {},
+                ControlFlow::WaitUntil(next) if next <= at => {},
+                _ => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            }
         }
     }
 
