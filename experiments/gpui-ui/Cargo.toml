@@ -1,0 +1,12 @@
+[package]
+name = "pinshot-gpui-preview"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+pinshot-core = { path = "../../rust/crates/pinshot-core" }
