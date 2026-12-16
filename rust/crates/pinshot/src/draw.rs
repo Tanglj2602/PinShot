@@ -867,6 +867,13 @@ impl OverlayFront {
         } else {
             hole.intersect(restore_r)
         };
+        // No effect annotations remain: don't retain full-screen effect previews.
+        if !shapes.iter().any(|s| matches!(s.kind, Tool::Mosaic | Tool::Eraser)) {
+            if self.effect_frame.take().is_some() {
+                self.effect_shapes.clear();
+                pinshot_core::render::release_preview_buffers();
+            }
+        }
         if shapes.is_empty() {
             let t_restore = std::time::Instant::now();
             self.restore(restore_r);
