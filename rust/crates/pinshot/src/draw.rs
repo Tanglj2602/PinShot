@@ -401,9 +401,6 @@ fn blit_raster_copy(pm: &mut Pixmap, img: &Raster, x: i32, y: i32) {
 /// Persistent overlay compositor: cached capture + dirty GDI present.
 pub struct OverlayFront {
     shot: Pixmap,
-    /// Frozen dim. Restores copy this — re-dimming from `shot` on each
-    /// dirty tile is why moving the mouse washed the rest of the freeze.
-    dimmed: Pixmap,
     frame: Pixmap,
     #[cfg(windows)]
     gdi: GdiBits,
@@ -675,9 +672,8 @@ impl OverlayFront {
         let shot_pm = shot.to_skia().ok_or("capture pixmap")?;
         crate::logutil::ms("overlay to_skia", t0);
         let t_dim = std::time::Instant::now();
-        let dimmed = dim_pixmap(&shot_pm, dim).ok_or("dim pixmap")?;
+        let frame = dim_pixmap(&shot_pm, dim).ok_or("dim pixmap")?;
         crate::logutil::ms("overlay dim", t_dim);
-        let frame = dimmed.clone();
         #[cfg(windows)]
         let t_gdi = std::time::Instant::now();
         #[cfg(windows)]
@@ -686,7 +682,6 @@ impl OverlayFront {
         crate::logutil::ms("overlay gdi dib", t_gdi);
         Ok(Self {
             shot: shot_pm,
-            dimmed,
             frame,
             #[cfg(windows)]
             gdi,
@@ -723,8 +718,10 @@ impl OverlayFront {
             return Ok(());
         }
         self.shot = shot_pm;
-        self.dimmed = dim_pixmap(&self.shot, self.dim).ok_or("dim pixmap")?;
-        self.frame = self.dimmed.clone();
+        let bounds = self.bounds();
+        dim_rect(&mut self.frame, &self.shot, bounds, self.dim);
+        self.effect_frame = None;
+        self.effect_shapes.clear();
         self.last_hole = Rect::EMPTY;
         self.last_chrome.clear();
         self.last_size_label = Rect::EMPTY;
@@ -744,7 +741,8 @@ impl OverlayFront {
         if r.is_empty() {
             return;
         }
-        copy_rect(&mut self.frame, &self.dimmed, r);
+        // Always restore from the immutable, undimmed source.
+        dim_rect(&mut self.frame, &self.shot, r, self.dim);
     }
 
     pub fn paint(
