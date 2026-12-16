@@ -1119,6 +1119,11 @@ impl Annotator {
             .max(sh.style.font_size as f32 / 7.0)
             .max(sh.style.size as f32 * 3.0)
             + 2.0;
+        // Text has a deliberately wider grab border than its glyph bounds.
+        // The broad-phase rejection must include that same border.
+        if sh.kind == Tool::Text {
+            margin = margin.max((sh.style.font_size.max(12) as f32) * 0.4 + 10.0);
+        }
         if sh.kind == Tool::Line && sh.style.has_arrow() {
             margin = margin.max(12.0 + sh.style.width as f32 * 2.0);
         }
@@ -1967,6 +1972,16 @@ mod tests {
             vec![Point::new(40.0, 40.0), Point::new(200.0, 160.0)],
             Style::default(),
         )
+    }
+
+    #[test]
+    fn text_grab_border_is_not_clipped_by_broad_phase() {
+        let a = Annotator::new();
+        let mut sh = Shape::new(Tool::Text, vec![Point::new(40.0, 40.0)], Style::default());
+        sh.style.font_size = 60;
+        let b = sh.bounds();
+        let p = Point::new(b.x - 30.0, b.y + b.h * 0.5);
+        assert!(a.hits_shape(&sh, p));
     }
 
     #[test]
