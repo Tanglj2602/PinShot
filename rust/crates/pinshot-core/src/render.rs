@@ -313,7 +313,7 @@ fn with_composed<T>(base: &Raster, shapes: &[Shape], read: impl FnOnce(&Raster) 
         // A completed live stroke is already flattened. Promote that frame
         // when the next stroke starts instead of replaying the old stroke.
         if same_base && prefix == cache.last_shapes && cache.last_frame.is_some() {
-            cache.frame = cache.last_frame.clone();
+            cache.frame = cache.last_frame.take();
             cache.shapes = prefix.to_vec();
         }
         if !same_base || !prefix.starts_with(&cache.shapes) || cache.frame.is_none() {
@@ -327,6 +327,9 @@ fn with_composed<T>(base: &Raster, shapes: &[Shape], read: impl FnOnce(&Raster) 
             cache.frame = Some(compose_onto(base, &prefix[old_len..], frame));
             cache.shapes = prefix.to_vec();
         }
+        // Drop the obsolete preview before allocating its replacement.
+        // The committed prefix remains available for incremental rendering.
+        cache.last_frame = None;
         let out = compose_onto(base, &shapes[prefix_len..], cache.frame.as_ref().unwrap().clone());
         cache.last_shapes = shapes.to_vec();
         read(cache.last_frame.insert(out))
