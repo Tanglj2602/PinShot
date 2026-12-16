@@ -1,0 +1,23 @@
+name: build-gpui-preview
+on:
+  pull_request:
+    paths:
+      - 'experiments/gpui-ui/**'
+      - 'rust/crates/pinshot-core/**'
+      - '.github/workflows/build-gpui-preview.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build GPUI preview
+        run: cargo build --release --manifest-path experiments/gpui-ui/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinshot-gpui-preview-windows
+          path: experiments/gpui-ui/target/release/pinshot-gpui-preview.exe
+          if-no-files-found: error
