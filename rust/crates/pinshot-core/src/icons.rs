@@ -248,7 +248,7 @@ pub fn draw_icon(pixmap: &mut Pixmap, kind: IconKind, cell: Rect, color: Option<
     if s <= 0.0 {
         return;
     }
-    let t = Transform::from_translate(cell.x, cell.y).pre_scale(s, s);
+    let t = Transform::from_translate(cell.x + (cell.w - 20.0 * s) * 0.5, cell.y + (cell.h - 20.0 * s) * 0.5).pre_scale(s, s);
     let p = paint(color);
     let st = stroke(1.6);
 
@@ -297,12 +297,12 @@ pub fn draw_icon(pixmap: &mut Pixmap, kind: IconKind, cell: Rect, color: Option<
             }
         }
         IconKind::Rect => {
-            if let Some(r) = tiny_skia::Rect::from_xywh(3.5, 5.5, 13.0, 9.0) {
+            if let Some(r) = tiny_skia::Rect::from_xywh(3.0, 4.5, 14.0, 11.0) {
                 pixmap.stroke_path(&PathBuilder::from_rect(r), &p, &st, t, None);
             }
         }
         IconKind::Ellipse => {
-            if let Some(r) = tiny_skia::Rect::from_xywh(3.0, 5.0, 14.0, 10.0) {
+            if let Some(r) = tiny_skia::Rect::from_xywh(3.0, 4.5, 14.0, 11.0) {
                 let path = PathBuilder::from_oval(r).unwrap();
                 pixmap.stroke_path(&path, &p, &st, t, None);
             }
@@ -468,31 +468,29 @@ pub fn draw_icon(pixmap: &mut Pixmap, kind: IconKind, cell: Rect, color: Option<
             }
         }
         IconKind::Mosaic => {
-            for i in 0..3 {
-                for j in 0..3 {
-                    if (i + j) % 2 == 0 {
-                        if let Some(r) = tiny_skia::Rect::from_xywh(
-                            4.0 + i as f32 * 4.0,
-                            4.0 + j as f32 * 4.0,
-                            4.0,
-                            4.0,
-                        ) {
-                            pixmap.fill_rect(r, &p, t, None);
-                        }
+            // A separated pixel grid remains legible on a 20px toolbar.
+            for y in 0..3 {
+                for x in 0..3 {
+                    let alpha = if (x + y) % 2 == 0 { color.a } else { color.a / 3 };
+                    let tile = Rgba::rgba(color.r, color.g, color.b, alpha);
+                    if let Some(r) = tiny_skia::Rect::from_xywh(
+                        3.0 + x as f32 * 5.0, 3.0 + y as f32 * 5.0, 4.0, 4.0,
+                    ) {
+                        pixmap.fill_rect(r, &paint(tile), t, None);
                     }
                 }
             }
-            if let Some(r) = tiny_skia::Rect::from_xywh(4.0, 4.0, 12.0, 12.0) {
-                pixmap.stroke_path(&PathBuilder::from_rect(r), &p, &st, t, None);
-            }
         }
         IconKind::Text => {
-            // A simple "T" built from two strokes (no system font needed).
+            // Font-independent text glyph with a stable baseline.
             if let Some(path) = line_path((5.0, 5.0), (15.0, 5.0)) {
                 pixmap.stroke_path(&path, &p, &stroke(2.0), t, None);
             }
             if let Some(path) = line_path((10.0, 5.0), (10.0, 16.0)) {
-                pixmap.stroke_path(&path, &p, &stroke(2.0), t, None);
+                pixmap.stroke_path(&path, &p, &st, t, None);
+            }
+            if let Some(path) = line_path((7.0, 16.0), (13.0, 16.0)) {
+                pixmap.stroke_path(&path, &p, &st, t, None);
             }
         }
         IconKind::Number => {
@@ -549,13 +547,15 @@ pub fn draw_icon(pixmap: &mut Pixmap, kind: IconKind, cell: Rect, color: Option<
             }
         }
         IconKind::Pin => {
-            if let Some(path) = line_path((10.0, 12.0), (10.0, 18.0)) {
+            let mut pb = PathBuilder::new();
+            pb.move_to(6.0, 3.0);
+            for (x,y) in [(14.0,3.0),(13.0,5.0),(13.0,9.0),(16.0,12.0),
+                (4.0,12.0),(7.0,9.0),(7.0,5.0),(6.0,3.0)] { pb.line_to(x,y); }
+            pb.close();
+            if let Some(path) = pb.finish() {
                 pixmap.stroke_path(&path, &p, &st, t, None);
             }
-            if let Some(r) = tiny_skia::Rect::from_xywh(6.0, 3.0, 8.0, 7.0) {
-                pixmap.stroke_path(&PathBuilder::from_rect(r), &p, &st, t, None);
-            }
-            if let Some(path) = line_path((4.0, 11.0), (16.0, 11.0)) {
+            if let Some(path) = line_path((10.0, 12.0), (10.0, 18.0)) {
                 pixmap.stroke_path(&path, &p, &st, t, None);
             }
         }
@@ -588,23 +588,31 @@ pub fn draw_icon(pixmap: &mut Pixmap, kind: IconKind, cell: Rect, color: Option<
             }
         }
         IconKind::Select => {
-            if let Some(r) = tiny_skia::Rect::from_xywh(4.0, 4.0, 10.0, 10.0) {
-                pixmap.stroke_path(&PathBuilder::from_rect(r), &p, &st, t, None);
-            }
-            if let Some(path) = line_path((14.0, 14.0), (17.0, 17.0)) {
+            let mut pb = PathBuilder::new();
+            pb.move_to(4.0, 3.0);
+            pb.line_to(15.5, 11.0);
+            pb.line_to(10.2, 12.1);
+            pb.line_to(8.0, 17.0);
+            pb.close();
+            if let Some(path) = pb.finish() {
                 pixmap.stroke_path(&path, &p, &st, t, None);
             }
         }
         IconKind::Eraser => {
             let mut pb = PathBuilder::new();
-            pb.move_to(4.0, 13.0);
-            pb.line_to(11.0, 5.0);
-            pb.line_to(16.0, 10.0);
-            pb.line_to(10.0, 16.0);
-            pb.line_to(6.0, 16.0);
+            pb.move_to(3.0, 12.0);
+            pb.line_to(11.0, 3.5);
+            pb.line_to(17.0, 9.5);
+            pb.line_to(10.0, 17.0);
+            pb.line_to(7.5, 17.0);
             pb.close();
             if let Some(path) = pb.finish() {
                 pixmap.stroke_path(&path, &p, &st, t, None);
+            }
+            for (a, b) in [((6.5, 8.5), (13.5, 15.0)), ((10.0, 17.0), (17.0, 17.0))] {
+                if let Some(path) = line_path(a, b) {
+                    pixmap.stroke_path(&path, &p, &st, t, None);
+                }
             }
         }
         IconKind::Check => {
