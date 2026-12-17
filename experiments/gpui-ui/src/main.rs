@@ -119,6 +119,21 @@ fn main() {
     } else { None };
     gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(820.), px(580.)), cx);
+        let full = std::env::args().any(|arg| arg == "--fullscreen-snip");
+        let capture = if full {
+            if let Some(frame) = capture {
+                cx.open_window(WindowOptions {
+                    window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                }, move |_, cx| cx.new(|_| annotation_ui::AnnotationUi::fullscreen(frame))).detach_and_log_err(cx);
+                cx.activate(true);
+                return;
+            }
+            eprintln!("--fullscreen-snip requires --capture-with <pinshot.exe>");
+            cx.quit();
+            return;
+        } else { capture };
         if capture.is_some() || std::env::args().any(|arg| arg == "--annotation-preview") {
             cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
                 move |_, cx| cx.new(|_| annotation_ui::AnnotationUi::new(capture))).detach_and_log_err(cx);
