@@ -11,6 +11,8 @@ pub struct AnnotationUi {
     origin: Rc<Cell<gpui::Point<Pixels>>>,
     dragging: bool,
     cropping: bool,
+    fullscreen_select: bool,
+    viewport: Rc<Cell<gpui::Size<Pixels>>>,
     crop_start: Option<Point>,
     crop_end: Option<Point>,
     status: String,
@@ -47,7 +49,7 @@ impl AnnotationUi {
             }
             to_image(Raster::from_rgba(40,40,rgba).unwrap())
         }).collect();
-        Self { editor, base, preview, icons, origin: Rc::new(Cell::new(gpui::point(px(0.),px(0.)))), dragging: false, cropping: false, crop_start: None, crop_end: None, status: String::new(), last_shapes: Vec::new() }
+        Self { editor, base, preview, icons, origin: Rc::new(Cell::new(gpui::point(px(0.),px(0.)))), dragging: false, cropping: false, fullscreen_select: false, viewport: Rc::new(Cell::new(gpui::size(px(720.),px(300.)))), crop_start: None, crop_end: None, status: String::new(), last_shapes: Vec::new() }
     }
 
     fn refresh(&mut self, window: &mut Window) {
@@ -59,7 +61,19 @@ impl AnnotationUi {
         self.last_shapes = shapes;
     }
 
+    pub fn fullscreen(capture: Raster) -> Self {
+        let mut view = Self::new(Some(capture));
+        view.fullscreen_select = true;
+        view.cropping = true;
+        view
+    }
+
     fn scale(&self) -> f32 {
+        if self.fullscreen_select {
+            let size = self.viewport.get();
+            return (f32::from(size.width) / self.base.width.max(1) as f32)
+                .min(f32::from(size.height) / self.base.height.max(1) as f32).max(0.001);
+        }
         (720.0 / self.base.width.max(1) as f32)
             .min(300.0 / self.base.height.max(1) as f32).min(1.0)
     }
@@ -92,6 +106,10 @@ impl AnnotationUi {
         let old = std::mem::replace(&mut self.preview, to_image(self.base.clone()));
         let _ = window.drop_image(old);
         self.cropping = false;
+        if self.fullscreen_select {
+            self.fullscreen_select = false;
+            window.toggle_fullscreen();
+        }
         self.crop_start = None;
         self.crop_end = None;
     }
@@ -133,7 +151,61 @@ impl AnnotationUi {
                    (f32::from(p.y-o.y)/scale).clamp(0., self.base.height as f32-1.))
     }
 
+    fn selection_view(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let viewport = self.viewport.clone();
+        let origin = self.origin.clone();
+        let image = self.preview.clone();
+        let selection = self.crop_start.zip(self.crop_end);
+        let width = self.base.width as f32;
+        let height = self.base.height as f32;
+        let drawing = canvas(move |bounds,_,_| {
+            viewport.set(bounds.size);
+            let scale = (f32::from(bounds.size.width)/width).min(f32::from(bounds.size.height)/height);
+            let offset = gpui::point((bounds.size.width-px(width*scale))/2., (bounds.size.height-px(height*scale))/2.);
+            origin.set(bounds.origin+offset);
+            (bounds.origin+offset,scale)
+        }, move |bounds,(origin,scale),window,_| {
+            let image_bounds = gpui::Bounds { origin, size: gpui::size(px(width*scale),px(height*scale)) };
+            let _ = window.paint_image(image_bounds,image_bounds,Default::default(),image,0,false);
+            let (left,top,right,bottom) = if let Some((a,b)) = selection {
+                (origin.x+px(a.x.min(b.x)*scale),origin.y+px(a.y.min(b.y)*scale),
+                 origin.x+px(a.x.max(b.x)*scale),origin.y+px(a.y.max(b.y)*scale))
+            } else { (bounds.origin.x,bounds.origin.y,bounds.origin.x,bounds.origin.y) };
+            let x0=bounds.origin.x; let y0=bounds.origin.y;
+            let x1=x0+bounds.size.width; let y1=y0+bounds.size.height;
+            for (x,y,w,h) in [(x0,y0,x1-x0,top-y0),(x0,bottom,x1-x0,y1-bottom),
+                (x0,top,left-x0,bottom-top),(right,top,x1-right,bottom-top)] {
+                if w>px(0.) && h>px(0.) {
+                    window.paint_quad(gpui::quad(gpui::Bounds { origin: gpui::point(x,y), size: gpui::size(w,h) },
+                        px(0.),rgb(0x000000).alpha(0.55),px(0.),gpui::transparent_black(),Default::default()));
+                }
+            }
+            if selection.is_some() {
+                window.paint_quad(gpui::quad(gpui::Bounds { origin: gpui::point(left,top), size: gpui::size(right-left,bottom-top) },
+                    px(0.),gpui::transparent_black(),px(1.),rgb(0x3276ee),Default::default()));
+            }
+        }).size_full();
+        div().relative().size_full().bg(rgb(0x000000))
+            .child(div().size_full().child(drawing)
+                .on_mouse_down(MouseButton::Left,cx.listener(|this,ev:&gpui::MouseDownEvent,_,cx| {
+                    let p=this.local(ev.position); this.crop_start=Some(p);this.crop_end=Some(p);this.dragging=true;cx.notify();
+                }))
+                .on_mouse_move(cx.listener(|this,ev:&gpui::MouseMoveEvent,_,cx| {
+                    if this.dragging {this.crop_end=Some(this.local(ev.position));cx.notify();}
+                }))
+                .on_mouse_up(MouseButton::Left,cx.listener(|this,ev:&gpui::MouseUpEvent,window,cx| {
+                    this.finish_drag(ev.position,window);cx.notify();
+                })))
+            .child(div().absolute().top_2().left_2().flex().gap_3().p_3().rounded_md().bg(rgb(0xffffff)).text_color(rgb(0x20242b))
+                .child("拖动选区")
+                .child(div().id("full-confirm").cursor_pointer().child("确认").on_click(cx.listener(|this,_,window,cx| {
+                    this.apply_crop(window);cx.notify();
+                })))
+                .child(div().id("full-cancel").cursor_pointer().child("取消").on_click(cx.listener(|_,_,window,_| window.remove_window()))))
+    }
+
     pub fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.fullscreen_select { return self.selection_view(cx); }
         let mut toolbar = div().flex().gap_2().p_3().bg(rgb(0xffffff));
         let tools = [
             (Tool::Select, "选择"), (Tool::Rect, "矩形"), (Tool::Ellipse, "椭圆"),
