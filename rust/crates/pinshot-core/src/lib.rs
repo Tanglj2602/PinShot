@@ -3,6 +3,7 @@
 //! This crate is portable (Linux CI unit tests + Windows app). Windowing lives in `pinshot`.
 
 pub mod annotation;
+pub mod capture_wire;
 pub mod color;
 pub mod colorpicker;
 pub mod config;
