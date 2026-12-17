@@ -1,5 +1,11 @@
 name: build-gpui-preview
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'experiments/gpui-ui/**'
+      - 'rust/**'
+      - '.github/workflows/build-gpui-preview.yml'
   pull_request:
     paths:
       - 'experiments/gpui-ui/**'
@@ -22,4 +28,23 @@ jobs:
         with:
           name: pinshot-gpui-preview-windows
           path: experiments/gpui-ui/target/release/pinshot-gpui-preview.exe
+          if-no-files-found: error
+      - name: Build matching native capture host
+        run: cargo build --release --manifest-path rust/Cargo.toml --bin pinshot
+      - name: Stage portable GPUI test bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force gpui-test | Out-Null
+          Copy-Item experiments/gpui-ui/target/release/pinshot-gpui-preview.exe gpui-test/
+          Copy-Item rust/target/release/pinshot.exe gpui-test/
+          '@echo off' | Set-Content gpui-test/Start-Screenshot.cmd -Encoding ascii
+          'cd /d "%~dp0"' | Add-Content gpui-test/Start-Screenshot.cmd -Encoding ascii
+          'pinshot-gpui-preview.exe --capture-with ".\pinshot.exe" --fullscreen-snip --output "%TEMP%\PinShot-test-%RANDOM%.png"' | Add-Content gpui-test/Start-Screenshot.cmd -Encoding ascii
+          '@echo off' | Set-Content gpui-test/Start-Settings.cmd -Encoding ascii
+          'cd /d "%~dp0"' | Add-Content gpui-test/Start-Settings.cmd -Encoding ascii
+          'pinshot-gpui-preview.exe' | Add-Content gpui-test/Start-Settings.cmd -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PinShot-GPUI-Windows-x64-test
+          path: gpui-test/
           if-no-files-found: error
