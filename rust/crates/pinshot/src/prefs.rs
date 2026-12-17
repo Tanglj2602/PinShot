@@ -82,13 +82,15 @@ pub fn open(cfg: Config, proxy: EventLoopProxy<AppEvent>) {
     }
     match std::env::current_exe().and_then(|exe| {
         #[cfg(windows)]
-        if std::env::var_os("PINSHOT_EXPERIMENTAL_GPUI").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        if std::env::var_os("PINSHOT_LEGACY_UI").as_deref() != Some(std::ffi::OsStr::new("1")) {
             let gpui = exe.with_file_name("pinshot-gpui-preview.exe");
             if gpui.is_file() {
                 match std::process::Command::new(gpui).arg("--live-settings").spawn() {
                     Ok(child) => return Ok(child),
                     Err(e) => crate::logutil::error(&format!("GPUI settings fallback: {e}")),
                 }
+            } else {
+                crate::logutil::log("GPUI settings helper missing; using legacy settings");
             }
         }
         std::process::Command::new(exe)

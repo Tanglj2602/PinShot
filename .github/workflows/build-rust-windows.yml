@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - "rust/**"
+      - "experiments/gpui-ui/**"
       - "tools/package-windows.ps1"
       - "tools/test-windows-upgrade.ps1"
       - "tools/test-windows-runtime.ps1"
@@ -75,6 +76,13 @@ jobs:
           path: rust/target/release/pinshot-ocr.exe
           if-no-files-found: error
 
+      - name: Test and build GPUI host UI
+        run: |
+          cargo test --manifest-path ../experiments/gpui-ui/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --manifest-path ../experiments/gpui-ui/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item ../experiments/gpui-ui/target/release/pinshot-gpui-preview.exe ./target/release/
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --yes --no-progress
