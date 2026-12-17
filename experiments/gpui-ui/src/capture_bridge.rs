@@ -11,7 +11,7 @@ pub fn capture(exe: &Path) -> Result<Raster, String> {
         cmd.creation_flags(0x08000000);
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let result = (|| {
+    let result: Result<Raster, String> = (|| {
         let mut stream = child.stdout.take().ok_or("Missing capture pipe")?;
         let frame = capture_wire::read_frame(&mut stream).map_err(|e| e.to_string())?;
         let mut extra = [0u8; 1];
