@@ -5,6 +5,7 @@ use pinshot_core::{annotation::{Annotator, Tool, ArrowKind, DrawMode, Effect}, c
 
 pub struct AnnotationUi {
     editor: Annotator,
+    text_entry: Option<(Point, gpui::Entity<crate::text_entry::TextEntry>)>,
     base: Raster,
     preview: Arc<RenderImage>,
     icons: Vec<Arc<RenderImage>>,
@@ -49,7 +50,7 @@ impl AnnotationUi {
             }
             to_image(Raster::from_rgba(40,40,rgba).unwrap())
         }).collect();
-        Self { editor, base, preview, icons, origin: Rc::new(Cell::new(gpui::point(px(0.),px(0.)))), dragging: false, cropping: false, fullscreen_select: false, viewport: Rc::new(Cell::new(gpui::size(px(720.),px(300.)))), crop_start: None, crop_end: None, status: String::new(), last_shapes: Vec::new() }
+        Self { editor, text_entry: None, base, preview, icons, origin: Rc::new(Cell::new(gpui::point(px(0.),px(0.)))), dragging: false, cropping: false, fullscreen_select: false, viewport: Rc::new(Cell::new(gpui::size(px(720.),px(300.)))), crop_start: None, crop_end: None, status: String::new(), last_shapes: Vec::new() }
     }
 
     fn refresh(&mut self, window: &mut Window) {
@@ -217,7 +218,7 @@ impl AnnotationUi {
             toolbar = toolbar.child(div().id(("tool",i)).px_2().py_2().rounded_md().cursor_pointer()
                 .bg(rgb(if self.editor.tool == Some(tool) { 0xdbeafe } else { 0xf4f5f7 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.editor.set_tool(Some(tool)); this.refresh(window); cx.notify();
+                    this.text_entry = None; this.editor.set_tool(Some(tool)); this.refresh(window); cx.notify();
                 })).child(div().flex().flex_col().items_center().gap_1().child(img(self.icons[i].clone()).size(px(20.))).child(label)));
         }
         let mut properties = div().flex().items_center().gap_3().p_3().bg(rgb(0xffffff));
@@ -258,6 +259,25 @@ impl AnnotationUi {
                     })));
             }
         }
+        let text_panel = self.text_entry.as_ref().map(|(_,entry)| {
+            div().flex().items_center().gap_2().p_2().bg(rgb(0xffffff))
+                .child(div().flex_1().min_w_0().child(entry.clone()))
+                .child(div().id("text-place").cursor_pointer().child("确认文字").on_click(cx.listener(|this,_,window,cx| {
+                    if let Some((point,entry)) = this.text_entry.as_ref() {
+                        let point=*point;
+                        if entry.read(cx).composing() { return; }
+                        let text=entry.read(cx).text().to_owned();
+                        this.text_entry=None;
+                        this.editor.start_text(point,None);
+                        this.editor.insert_str(&text);
+                        this.editor.commit_text(false);
+                        this.refresh(window);cx.notify();
+                    }
+                })))
+                .child(div().id("text-cancel").cursor_pointer().child("取消").on_click(cx.listener(|this,_,_,cx| {
+                    this.text_entry=None;cx.notify();
+                })))
+        });
         let actions = div().flex().gap_3().p_3()
             .child(div().id("crop").cursor_pointer().child(if self.cropping { "取消框选" } else { "框选区域" }).on_click(cx.listener(|this, _, _, cx| { this.cropping = !this.cropping; this.crop_start = None; this.crop_end = None; cx.notify(); })))
             .child(div().id("apply-crop").cursor_pointer().child("确认裁剪").on_click(cx.listener(|this, _, window, cx| { this.apply_crop(window); cx.notify(); })))
@@ -281,7 +301,7 @@ impl AnnotationUi {
                 this.export(); cx.notify();
             })));
         div().size_full().flex().flex_col().gap_2().p_3().bg(rgb(0xf3f5f8)).text_color(rgb(0x20242b))
-            .child(toolbar).child(properties).child(actions)
+            .child(toolbar).child(properties).children(text_panel).child(actions)
             .child({
                 let origin = self.origin.clone();
                 let selection = self.crop_start.zip(self.crop_end);
@@ -305,12 +325,11 @@ impl AnnotationUi {
                             this.crop_start = Some(p); this.crop_end = Some(p); this.dragging = true; cx.notify(); return;
                         }
                         if this.editor.tool == Some(Tool::Text) {
-                            if let Some(text) = std::env::args().skip_while(|a| a != "--text").nth(1) {
-                                this.editor.start_text(p,None);
-                                this.editor.insert_str(&text);
-                                this.editor.commit_text(false);
-                                this.refresh(window); cx.notify();
-                            } else { this.status = "文字实验：请用 --text 指定文字；IME 尚未接入".into(); cx.notify(); }
+                            let entry=cx.new(|cx|crate::text_entry::TextEntry::new(cx));
+                            let focus=entry.read(cx).focus();
+                            this.text_entry=Some((p,entry));
+                            window.focus(&focus,cx);
+                            cx.notify();
                             return;
                         }
                         this.dragging = this.editor.press(p, ev.modifiers.shift);
@@ -334,7 +353,7 @@ impl AnnotationUi {
             })
             .child(format!("{} × {} · {} 个对象 · 显示 {:.0}%",self.base.width,self.base.height,self.editor.shapes.len(),self.scale()*100.))
             .child(self.status.clone())
-            .child("实验编辑器；框选会裁剪并合并已有标注；原生全屏遮罩及 IME 未迁移")
+            .child("实验编辑器；框选会裁剪并合并已有标注；文字支持平台输入接口，需实机验证")
     }
 }
 
