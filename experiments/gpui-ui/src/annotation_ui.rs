@@ -190,6 +190,19 @@ impl AnnotationUi {
             .child(div().id("crop").cursor_pointer().child(if self.cropping { "取消框选" } else { "框选区域" }).on_click(cx.listener(|this, _, _, cx| { this.cropping = !this.cropping; this.crop_start = None; this.crop_end = None; cx.notify(); })))
             .child(div().id("apply-crop").cursor_pointer().child("确认裁剪").on_click(cx.listener(|this, _, window, cx| { this.apply_crop(window); cx.notify(); })))
             .child(div().id("copy").cursor_pointer().child("复制").on_click(cx.listener(|this, _, _, cx| this.copy(cx))))
+            .child(div().id("pin").cursor_pointer().child("贴图").on_click(cx.listener(|this, _, _, cx| {
+                let frame = render::compose(&this.base, &this.editor.visible_shapes());
+                let scale = (900.0 / frame.width.max(1) as f32).min(650.0 / frame.height.max(1) as f32).min(1.0);
+                let bounds = gpui::Bounds::centered(None, gpui::size(px((frame.width as f32 * scale).max(160.)), px((frame.height as f32 * scale + 36.).max(100.))), cx);
+                let options = gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    kind: gpui::WindowKind::PopUp,
+                    titlebar: None,
+                    ..Default::default()
+                };
+                let image = to_image(frame);
+                cx.open_window(options, move |_, cx| cx.new(|_| PinPreview { image, scale: 1.0 })).detach_and_log_err(cx);
+            })))
             .child(div().id("undo").cursor_pointer().child("撤销").on_click(cx.listener(|this, _, window, cx| { this.editor.undo(); this.refresh(window); cx.notify(); })))
             .child(div().id("redo").cursor_pointer().child("重做").on_click(cx.listener(|this, _, window, cx| { this.editor.redo(); this.refresh(window); cx.notify(); })))
             .child(div().id("export").cursor_pointer().child("导出 PNG").on_click(cx.listener(|this, _, _, cx| {
@@ -263,4 +276,28 @@ fn to_image(mut raster: Raster) -> Arc<RenderImage> {
     for px in raster.pixels.chunks_exact_mut(4) { px.swap(0,2); }
     let buffer = image::RgbaImage::from_raw(raster.width,raster.height,raster.pixels).unwrap();
     Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buffer)]))
+}
+
+struct PinPreview {
+    image: Arc<RenderImage>,
+    scale: f32,
+}
+
+impl gpui::Render for PinPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bar = div().flex().items_center().gap_3().px_2().h(px(36.)).bg(rgb(0x20242b)).text_color(rgb(0xffffff))
+            .child(div().flex_1().child("PinShot").on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()))
+            .child(div().id("pin-minus").cursor_pointer().child("−").on_click(cx.listener(|this, _, _, cx| {
+                this.scale = (this.scale / 1.25).max(0.25); cx.notify();
+            })))
+            .child(format!("{:.0}%", self.scale * 100.))
+            .child(div().id("pin-plus").cursor_pointer().child("+").on_click(cx.listener(|this, _, _, cx| {
+                this.scale = (this.scale * 1.25).min(4.0); cx.notify();
+            })))
+            .child(div().id("pin-close").cursor_pointer().child("×").on_click(cx.listener(|_, _, window, _| window.remove_window())));
+        div().size_full().flex().flex_col().bg(rgb(0x171717))
+            .child(bar)
+            .child(div().flex_1().overflow_hidden().flex().items_center().justify_center()
+                .child(img(self.image.clone()).w(gpui::relative(self.scale)).h(gpui::relative(self.scale))))
+    }
 }
