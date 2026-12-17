@@ -22,6 +22,7 @@ impl Field {
     }
 }
 mod settings_bridge;
+mod annotation_ui;
 struct Preferences { draft: Config, saved: Config, tab: usize, status: String, live: bool }
 impl Render for Preferences {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -95,6 +96,12 @@ impl Render for Preferences {
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(820.), px(580.)), cx);
+        if std::env::args().any(|arg| arg == "--annotation-preview") {
+            cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+                |_, cx| cx.new(|_| annotation_ui::AnnotationUi::new())).detach_and_log_err(cx);
+            cx.activate(true);
+            return;
+        }
         cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
             |_, cx| cx.new(|_| {
                 let live = std::env::args().any(|arg| arg == "--live-settings");
