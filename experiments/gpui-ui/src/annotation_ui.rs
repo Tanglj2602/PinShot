@@ -10,6 +10,9 @@ pub struct AnnotationUi {
     icons: Vec<Arc<RenderImage>>,
     origin: Rc<Cell<gpui::Point<Pixels>>>,
     dragging: bool,
+    cropping: bool,
+    crop_start: Option<Point>,
+    crop_end: Option<Point>,
     status: String,
     last_shapes: Vec<pinshot_core::annotation::Shape>,
 }
@@ -44,7 +47,7 @@ impl AnnotationUi {
             }
             to_image(Raster::from_rgba(40,40,rgba).unwrap())
         }).collect();
-        Self { editor, base, preview, icons, origin: Rc::new(Cell::new(gpui::point(px(0.),px(0.)))), dragging: false, status: String::new(), last_shapes: Vec::new() }
+        Self { editor, base, preview, icons, origin: Rc::new(Cell::new(gpui::point(px(0.),px(0.)))), dragging: false, cropping: false, crop_start: None, crop_end: None, status: String::new(), last_shapes: Vec::new() }
     }
 
     fn refresh(&mut self, window: &mut Window) {
@@ -62,12 +65,49 @@ impl AnnotationUi {
     }
 
     fn finish_drag(&mut self, p: gpui::Point<Pixels>, window: &mut Window) {
+        if self.cropping {
+            if self.crop_start.is_some() { self.crop_end = Some(self.local(p)); }
+            self.dragging = false;
+            return;
+        }
         if self.dragging {
             let p = self.local(p);
             self.editor.release(p);
             self.dragging = false;
             self.refresh(window);
         }
+    }
+
+    fn apply_crop(&mut self, window: &mut Window) {
+        let (Some(a), Some(b)) = (self.crop_start, self.crop_end) else { return; };
+        let rect = Rect::new(a.x.min(b.x).floor(), a.y.min(b.y).floor(),
+            (a.x-b.x).abs().ceil()+1., (a.y-b.y).abs().ceil()+1.);
+        let frame = render::compose(&self.base, &self.editor.visible_shapes());
+        let cropped = frame.crop(rect);
+        if cropped.width < 2 || cropped.height < 2 { return; }
+        self.base = cropped;
+        self.editor = Annotator::new();
+        self.editor.set_tool(Some(Tool::Rect));
+        self.last_shapes.clear();
+        let old = std::mem::replace(&mut self.preview, to_image(self.base.clone()));
+        let _ = window.drop_image(old);
+        self.cropping = false;
+        self.crop_start = None;
+        self.crop_end = None;
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let frame = render::compose(&self.base, &self.editor.visible_shapes());
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut clipboard = arboard::Clipboard::new()?;
+            clipboard.set_image(arboard::ImageData {
+                width: frame.width as usize, height: frame.height as usize,
+                bytes: std::borrow::Cow::Owned(frame.pixels),
+            })?;
+            Ok(())
+        })();
+        self.status = match result { Ok(()) => "已复制图像".into(), Err(e) => format!("复制失败: {e}") };
+        cx.notify();
     }
 
     fn export(&mut self) {
@@ -147,6 +187,9 @@ impl AnnotationUi {
             }
         }
         let actions = div().flex().gap_3().p_3()
+            .child(div().id("crop").cursor_pointer().child(if self.cropping { "取消框选" } else { "框选区域" }).on_click(cx.listener(|this, _, _, cx| { this.cropping = !this.cropping; this.crop_start = None; this.crop_end = None; cx.notify(); })))
+            .child(div().id("apply-crop").cursor_pointer().child("确认裁剪").on_click(cx.listener(|this, _, window, cx| { this.apply_crop(window); cx.notify(); })))
+            .child(div().id("copy").cursor_pointer().child("复制").on_click(cx.listener(|this, _, _, cx| this.copy(cx))))
             .child(div().id("undo").cursor_pointer().child("撤销").on_click(cx.listener(|this, _, window, cx| { this.editor.undo(); this.refresh(window); cx.notify(); })))
             .child(div().id("redo").cursor_pointer().child("重做").on_click(cx.listener(|this, _, window, cx| { this.editor.redo(); this.refresh(window); cx.notify(); })))
             .child(div().id("export").cursor_pointer().child("导出 PNG").on_click(cx.listener(|this, _, _, cx| {
@@ -156,19 +199,42 @@ impl AnnotationUi {
             .child(toolbar).child(properties).child(actions)
             .child({
                 let origin = self.origin.clone();
+                let selection = self.crop_start.zip(self.crop_end);
+                let scale = self.scale();
                 div().relative().w(px(self.base.width as f32 * self.scale())).h(px(self.base.height as f32 * self.scale()))
                     .child(img(self.preview.clone()).size_full())
-                    .child(canvas(move |bounds,_,_| origin.set(bounds.origin), |_,_,_,_| {})
+                    .child(canvas(move |bounds,_,_| origin.set(bounds.origin), move |bounds,_,window,_| {
+                        if let Some((a,b)) = selection {
+                            let x = bounds.origin.x + px(a.x.min(b.x)*scale);
+                            let y = bounds.origin.y + px(a.y.min(b.y)*scale);
+                            let w = px((a.x-b.x).abs()*scale);
+                            let h = px((a.y-b.y).abs()*scale);
+                            window.paint_quad(gpui::quad(gpui::Bounds { origin: gpui::point(x,y), size: gpui::size(w,h) },
+                                px(0.), gpui::rgb(0x3276ee).alpha(0.12), px(1.), gpui::rgb(0x3276ee), Default::default()));
+                        }
+                    })
                         .absolute().top_0().left_0().size_full())
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
-                        if this.editor.tool == Some(Tool::Text) { return; }
                         let p = this.local(ev.position);
+                        if this.cropping {
+                            this.crop_start = Some(p); this.crop_end = Some(p); this.dragging = true; cx.notify(); return;
+                        }
+                        if this.editor.tool == Some(Tool::Text) {
+                            if let Some(text) = std::env::args().skip_while(|a| a != "--text").nth(1) {
+                                this.editor.start_text(p,None);
+                                this.editor.insert_str(&text);
+                                this.editor.commit_text(false);
+                                this.refresh(window); cx.notify();
+                            } else { this.status = "文字实验：请用 --text 指定文字；IME 尚未接入".into(); cx.notify(); }
+                            return;
+                        }
                         this.dragging = this.editor.press(p, ev.modifiers.shift);
                         this.refresh(window); cx.notify();
                     }))
                     .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                         if this.dragging {
                             let p = this.local(ev.position);
+                            if this.cropping { this.crop_end = Some(p); cx.notify(); return; }
                             if this.editor.move_to(p, ev.modifiers.shift) { this.refresh(window); cx.notify(); }
                         }
                     }))
@@ -183,7 +249,7 @@ impl AnnotationUi {
             })
             .child(format!("{} × {} · {} 个对象 · 显示 {:.0}%",self.base.width,self.base.height,self.editor.shapes.len(),self.scale()*100.))
             .child(self.status.clone())
-            .child("实验编辑器；原生全屏截图桥接已实现，区域选取及文字输入尚未迁移")
+            .child("实验编辑器；框选会裁剪并合并已有标注；原生全屏遮罩及 IME 未迁移")
     }
 }
 
