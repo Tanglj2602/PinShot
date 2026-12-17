@@ -71,6 +71,11 @@ try {
         $editionFeature = if ($Lite) { 'lite' } else { 'ocr' }
         & cargo build --locked --release --bin pinshot --no-default-features --features $editionFeature --target-dir $TargetDir
         if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+        if (-not $Lite) {
+            & cargo build --release --manifest-path ../experiments/gpui-ui/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { throw 'GPUI UI build failed' }
+            Copy-Item -LiteralPath (Join-Path $repo 'experiments\gpui-ui\target\release\pinshot-gpui-preview.exe') -Destination (Join-Path $TargetDir 'release')
+        }
     }
 } finally { Pop-Location }
 
@@ -81,7 +86,14 @@ $payload = Join-Path $stageRoot $name
 New-Item -ItemType Directory -Path $payload -Force | Out-Null
 $release = if ($ReleaseDir) { $ReleaseDir } else { Join-Path $TargetDir 'release' }
 Copy-Item -LiteralPath (Join-Path $release 'pinshot.exe') -Destination $payload
-if (-not $Lite) { Get-ChildItem -LiteralPath $release -Filter '*.dll' -File | Copy-Item -Destination $payload }
+if (-not $Lite) {
+    $gpuiHelper = Join-Path $release 'pinshot-gpui-preview.exe'
+    if (-not (Test-Path -LiteralPath $gpuiHelper)) {
+        throw 'Full Windows package requires pinshot-gpui-preview.exe; build the GPUI helper before packaging.'
+    }
+    Copy-Item -LiteralPath $gpuiHelper -Destination $payload
+    Get-ChildItem -LiteralPath $release -Filter '*.dll' -File | Copy-Item -Destination $payload
+}
 $expectedEdition = if ($Lite) { 'lite' } else { 'full' }
 $actualEdition = (& (Join-Path $payload 'pinshot.exe') --edition | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $actualEdition -ne $expectedEdition) { throw "Wrong edition for package: expected=$expectedEdition actual=$actualEdition" }
