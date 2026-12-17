@@ -18,10 +18,18 @@ fn main() {
         return;
     }
     #[cfg(feature = "lite")]
-    if args.iter().any(|a| a == "--automation" || a == "--capture-to") {
+    if args.iter().any(|a| a == "--automation" || a == "--capture-to" || a == "--capture-rgba") {
         pinshot::logutil_ensure();
         eprintln!("PinShot Lite does not include MCP/automation support.");
         std::process::exit(2);
+    }
+    #[cfg(not(feature = "lite"))]
+    if args.iter().any(|a| a == "--capture-rgba") {
+        if let Err(e) = pinshot::capture_to_stream() {
+            eprintln!("capture-rgba: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
     // Run before the GUI/single-instance path so MCP also works with a resident app.
     #[cfg(not(feature = "lite"))]
