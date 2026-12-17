@@ -24,6 +24,22 @@ impl Field {
 mod settings_bridge;
 mod annotation_ui;
 mod capture_bridge;
+// Preview settings must never copy API keys or unrelated production fields.
+fn preview_config(source: &Config) -> Config {
+    let mut out = Config::default();
+    out.language = source.language.clone();
+    out.theme = source.theme.clone();
+    out.start_minimized = source.start_minimized;
+    out.skip_abort_confirm = source.skip_abort_confirm;
+    out.snip_delay = source.snip_delay;
+    out.restore_session = source.restore_session;
+    out.history_max = source.history_max;
+    out.image_quality = source.image_quality;
+    out.private_mode = source.private_mode;
+    out.dim_alpha = source.dim_alpha;
+    out
+}
+
 struct Preferences { draft: Config, saved: Config, tab: usize, status: String, live: bool }
 impl Render for Preferences {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -82,7 +98,7 @@ impl Render for Preferences {
                         }
                     } else {
                         let path = config::config_dir().join("gpui-preview.toml");
-                        let validated = this.draft.clone().validate();
+                        let validated = preview_config(&this.draft).validate();
                         match validated.save_to(&path) {
                             Ok(()) => { this.saved = validated.clone(); this.draft = validated; this.status = "Preview saved / 预览已保存".into(); }
                             Err(e) => this.status = e.to_string(),
@@ -115,11 +131,27 @@ fn main() {
                 let path = config::config_dir().join("gpui-preview.toml");
                 let result = if !live && path.exists() { Config::load_from(&path) } else { config::load() };
                 let (draft, status, live) = match result {
-                    Ok(cfg) => (cfg, String::new(), live),
+                    Ok(cfg) => (if live { cfg } else { preview_config(&cfg) }, String::new(), live),
                     Err(e) => (Config::default(), format!("Config load failed; live editing disabled: {e}"), false),
                 };
                 Preferences { saved: draft.clone(), draft, tab: 0, status, live }
             })).detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    #[test]
+    fn only_supported_fields_are_copied() {
+        let mut source = Config::default();
+        source.theme = "dark".into();
+        source.quick_save_folder = "private-location".into();
+        source.translate.api_key = "example-secret".into();
+        let projected = preview_config(&source);
+        assert_eq!(projected.theme, "dark");
+        assert_eq!(projected.quick_save_folder, Config::default().quick_save_folder);
+        assert_ne!(projected.translate.api_key, source.translate.api_key);
+    }
 }
