@@ -85,6 +85,15 @@ pub fn capture_to_file(path: &std::path::Path) -> Result<(), String> {
 }
 
 
+/// Internal GPUI capture bridge. The caller must redirect stdout to a pipe.
+#[cfg(not(feature = "lite"))]
+pub fn capture_to_stream() -> Result<(), String> {
+    native::init_process();
+    let capture = capture::Capture::grab(false)?;
+    pinshot_core::capture_wire::write_frame(std::io::stdout().lock(), &capture.composed)
+        .map_err(|e| e.to_string())
+}
+
 /// Logging entry points shared by the GUI host and installer helper binary.
 pub fn init_diagnostics(args: &[String]) {
     logutil::init(args);
