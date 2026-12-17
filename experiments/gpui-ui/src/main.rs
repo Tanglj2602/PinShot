@@ -21,7 +21,8 @@ impl Field {
         }
     }
 }
-struct Preferences { draft: Config, saved: Config, tab: usize, status: String }
+mod settings_bridge;
+struct Preferences { draft: Config, saved: Config, tab: usize, status: String, live: bool }
 impl Render for Preferences {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = self.draft.theme == "dark";
@@ -42,7 +43,9 @@ impl Render for Preferences {
         let (en, cn) = TABS[self.tab];
         let mut body = div().flex().flex_col().flex_1().p_6().gap_3()
             .child(div().text_xl().child(tr(en, cn)))
-            .child(div().text_color(rgb(muted)).child(tr("GPUI preview · changes saved to a separate preview file", "GPUI 预览 · 修改仅保存到独立预览文件")));
+            .child(div().text_color(rgb(muted)).child(if self.live {
+                tr("Experimental live settings · only edited fields are applied", "实验性正式设置 · 仅应用已修改字段")
+            } else { tr("GPUI preview · separate preview file", "GPUI 预览 · 独立预览文件") }));
         let c = &self.draft;
         let rows: Vec<(&str, String, Field)> = match self.tab {
             0 => vec![(tr("Language","语言"),c.language.clone(),Field::Language),(tr("Start minimized","最小化启动"),onoff(c.start_minimized),Field::Minimized)],
@@ -70,14 +73,21 @@ impl Render for Preferences {
                 .on_click(cx.listener(|this, _, _, cx| { this.draft = this.saved.clone(); this.status.clear(); cx.notify(); })).child(tr("Revert","还原")))
             .child(div().id("save-preview").cursor_pointer().px_3().py_2().rounded_md().bg(rgb(0x326de0)).text_color(rgb(0xffffff))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let path = config::config_dir().join("gpui-preview.toml");
-                    match std::fs::create_dir_all(config::config_dir()).map_err(|e| e.to_string())
-                        .and_then(|_| this.draft.clone().validate().save_to(&path).map_err(|e| e.to_string())) {
-                        Ok(()) => { this.saved = this.draft.clone().validate(); this.draft = this.saved.clone(); this.status = "Preview saved / 预览已保存".into(); }
-                        Err(e) => this.status = e,
+                    if this.live {
+                        match settings_bridge::apply(&this.saved, &this.draft) {
+                            Ok((saved, status)) => { this.saved = saved.clone(); this.draft = saved; this.status = status; }
+                            Err(e) => this.status = e,
+                        }
+                    } else {
+                        let path = config::config_dir().join("gpui-preview.toml");
+                        let validated = this.draft.clone().validate();
+                        match validated.save_to(&path) {
+                            Ok(()) => { this.saved = validated.clone(); this.draft = validated; this.status = "Preview saved / 预览已保存".into(); }
+                            Err(e) => this.status = e.to_string(),
+                        }
                     }
                     cx.notify();
-                })).child(tr("Save preview","保存预览")));
+                })).child(if self.live { tr("Apply","应用") } else { tr("Save preview","保存预览") }));
         body = body.child(footer).child(div().text_color(rgb(muted)).child(self.status.clone()));
         div().size_full().flex().bg(rgb(bg)).text_color(rgb(ink)).child(nav).child(body)
     }
@@ -87,8 +97,14 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(820.), px(580.)), cx);
         cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
             |_, cx| cx.new(|_| {
-                let draft = Config::load_from(&config::config_dir().join("gpui-preview.toml")).or_else(|_| config::load()).unwrap_or_default();
-                Preferences { saved: draft.clone(), draft, tab: 0, status: String::new() }
+                let live = std::env::args().any(|arg| arg == "--live-settings");
+                let path = config::config_dir().join("gpui-preview.toml");
+                let result = if !live && path.exists() { Config::load_from(&path) } else { config::load() };
+                let (draft, status, live) = match result {
+                    Ok(cfg) => (cfg, String::new(), live),
+                    Err(e) => (Config::default(), format!("Config load failed; live editing disabled: {e}"), false),
+                };
+                Preferences { saved: draft.clone(), draft, tab: 0, status, live }
             })).detach_and_log_err(cx);
         cx.activate(true);
     });
