@@ -10,3 +10,7 @@ publish = false
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 pinshot-core = { path = "../../rust/crates/pinshot-core" }
+
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+smallvec = "1"
+tiny-skia = "0.11"
