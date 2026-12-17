@@ -23,6 +23,7 @@ impl Field {
 }
 mod settings_bridge;
 mod annotation_ui;
+mod text_entry;
 mod capture_bridge;
 // Preview settings must never copy API keys or unrelated production fields.
 fn preview_config(source: &Config) -> Config {
