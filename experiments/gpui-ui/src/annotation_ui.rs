@@ -15,7 +15,7 @@ pub struct AnnotationUi {
 }
 
 impl AnnotationUi {
-    pub fn new() -> Self {
+    pub fn new(capture: Option<Raster>) -> Self {
         let mut editor = Annotator::new();
         editor.set_tool(Some(Tool::Rect));
         let mut base = Raster::new(720, 300);
@@ -32,6 +32,7 @@ impl AnnotationUi {
                 }
             }
         }
+        if let Some(capture) = capture { base = capture; }
         let preview = to_image(base.clone());
         let icons = [Tool::Select,Tool::Rect,Tool::Ellipse,Tool::Line,Tool::Pen,Tool::Marker,Tool::Mosaic,Tool::Text,Tool::Number,Tool::Eraser].into_iter().map(|tool| {
             let mut pm = tiny_skia::Pixmap::new(40,40).unwrap();
@@ -182,7 +183,7 @@ impl AnnotationUi {
             })
             .child(format!("{} × {} · {} 个对象 · 显示 {:.0}%",self.base.width,self.base.height,self.editor.shapes.len(),self.scale()*100.))
             .child(self.status.clone())
-            .child("图像画布实验；文字输入、桌面捕获未接入")
+            .child("实验编辑器；原生全屏截图桥接已实现，区域选取及文字输入尚未迁移")
     }
 }
 
