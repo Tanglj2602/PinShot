@@ -97,6 +97,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         pins_hidden: false,
         snip: SnipSchedule::default(),
         snip_phase: SnipPhase::Idle,
+        gpui_snip_running: false,
         session_restored: false,
         restore: DesktopRestore::default(),
         prefs: None,
@@ -210,6 +211,7 @@ struct App {
     pins_hidden: bool,
     snip: SnipSchedule,
     snip_phase: SnipPhase,
+    gpui_snip_running: bool,
     session_restored: bool,
     restore: DesktopRestore,
     prefs: Option<crate::prefs_win::PrefsWin>,
@@ -368,6 +370,7 @@ impl App {
     }
 
     fn request_snip(&mut self, event_loop: &ActiveEventLoop, translate: bool) {
+        if self.gpui_snip_running { return; }
         if cfg!(feature = "lite") && translate { return; }
         if self.snip_phase == SnipPhase::Overlay {
             let closing_resnip = self
@@ -470,6 +473,41 @@ impl App {
         let t0 = Instant::now();
         let translate = self.snip.translate_next;
         self.snip.translate_next = false;
+
+        // Windows full edition: route ordinary screenshots through the bundled
+        // GPUI editor. Translation and Lite retain the mature native overlay.
+        #[cfg(windows)]
+        if !translate
+            && !self.gpui_snip_running
+            && std::env::var_os("PINSHOT_LEGACY_UI").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                let helper = exe.with_file_name("pinshot-gpui-preview.exe");
+                if helper.is_file() {
+                    let mut command = std::process::Command::new(&helper);
+                    command.arg("--capture-with").arg(&exe).arg("--fullscreen-snip");
+                    use std::os::windows::process::CommandExt;
+                    command.creation_flags(0x08000000);
+                    match command.spawn() {
+                        Ok(mut child) => {
+                            crate::logutil::log("snip: launched GPUI screenshot editor");
+                            self.gpui_snip_running = true;
+                            self.snip_phase = SnipPhase::Idle;
+                            let proxy = self.proxy.clone();
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                                let _ = proxy.send_event(AppEvent::Ipc("gpui-snip-finished".into()));
+                            });
+                            return;
+                        }
+                        Err(e) => crate::logutil::error(&format!("GPUI screenshot launch failed; using native overlay: {e}")),
+                    }
+                } else {
+                    crate::logutil::log("GPUI screenshot helper missing; using native overlay");
+                }
+            }
+        }
         crate::logutil::step("before capture");
         let dump = self.dump_capture && !self.cfg.private_mode;
         #[cfg(unix)]
@@ -1481,6 +1519,14 @@ impl App {
                 if let Some(fb) = &self.fallback {
                     fb.show();
                 }
+            }
+            "gpui-snip-finished" => {
+                self.gpui_snip_running = false;
+                self.restore_fallback_if_needed();
+                if let Some(tray) = &self.tray { tray.show_icon(); }
+                #[cfg(windows)]
+                { self.dxgi_idle_at = Some(Instant::now() + Duration::from_secs(15)); }
+                crate::logutil::log("snip: GPUI editor closed; restored tray");
             }
             _ => {}
         }
