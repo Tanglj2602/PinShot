@@ -50,6 +50,15 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path gpui-validation -Force | Out-Null
           Copy-Item rust/target/release/pinshot.exe gpui-validation/
+          # App-local MSVC runtime from the supported Visual Studio redistribution directory.
+          $crt = Get-ChildItem -LiteralPath (Join-Path $env:VCToolsRedistDir 'x64') -Directory -Filter 'Microsoft.VC*.CRT' |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'vcruntime140.dll') } | Select-Object -First 1
+          if (-not $crt) { throw 'MSVC x64 redistributable CRT not found' }
+          Copy-Item -LiteralPath (Join-Path $crt.FullName 'vcruntime140.dll') -Destination gpui-validation/
+          if (Test-Path -LiteralPath 'packaging/licenses') {
+            New-Item -ItemType Directory -Path gpui-validation/licenses -Force | Out-Null
+            Copy-Item -LiteralPath 'packaging/licenses' -Destination 'gpui-validation/licenses/runtime' -Recurse
+          }
           Copy-Item docs/gpui-migration.md gpui-validation/README.md
           Copy-Item tools/measure-snip-log.ps1 gpui-validation/
           Copy-Item rust/LICENSE gpui-validation/LICENSE

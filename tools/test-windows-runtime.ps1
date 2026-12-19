@@ -11,11 +11,11 @@ $systemDlls = @(
     'advapi32.dll', 'avrt.dll', 'bcrypt.dll', 'bcryptprimitives.dll',
     'cfgmgr32.dll', 'combase.dll', 'comctl32.dll', 'comdlg32.dll', 'crypt32.dll',
     'd3d11.dll', 'd3d12.dll', 'dbghelp.dll', 'dcomp.dll', 'dnsapi.dll', 'dwmapi.dll', 'dwrite.dll',
-    'dxcore.dll', 'dxgi.dll', 'gdi32.dll', 'imm32.dll', 'iphlpapi.dll',
+    'dxcore.dll', 'dxgi.dll', 'gdi32.dll', 'icuuc.dll', 'imm32.dll', 'iphlpapi.dll',
     'kernel32.dll', 'kernelbase.dll', 'msimg32.dll', 'msvcrt.dll', 'ncrypt.dll',
     'normaliz.dll', 'ntdll.dll', 'ole32.dll', 'oleaut32.dll', 'opengl32.dll',
     'powrprof.dll', 'propsys.dll', 'psapi.dll', 'rpcrt4.dll', 'secur32.dll',
-    'setupapi.dll', 'shell32.dll', 'shlwapi.dll', 'ucrtbase.dll', 'user32.dll',
+    'setupapi.dll', 'shell32.dll', 'shlwapi.dll', 'ucrtbase.dll', 'uiautomationcore.dll', 'user32.dll',
     'userenv.dll', 'usp10.dll', 'uxtheme.dll', 'version.dll', 'winhttp.dll',
     'wininet.dll', 'winmm.dll', 'winspool.drv', 'wintrust.dll', 'ws2_32.dll',
     'wtsapi32.dll'
