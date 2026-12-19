@@ -414,10 +414,13 @@ impl PrefsApp {
             return false;
         }
         self.draft = self.draft.clone().validate();
-        if let Err(e) = config::save(&self.draft) {
-            crate::logutil::error(&format!("save settings: {e}"));
-            self.status = tr("Could not save settings");
-            return false;
+        match config::save_changes(&self.saved, &self.draft) {
+            Ok(cfg) => self.draft = cfg,
+            Err(e) => {
+                crate::logutil::error(&format!("save settings: {e}"));
+                self.status = format!("{}: {e}", tr("Could not save settings"));
+                return false;
+            }
         }
         crate::logutil::set_level(&self.draft.log_level);
         self.saved = self.draft.clone();

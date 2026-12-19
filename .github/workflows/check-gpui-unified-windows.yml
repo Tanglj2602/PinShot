@@ -1,0 +1,82 @@
+name: check-gpui-unified-windows
+on:
+  pull_request:
+    paths:
+      - 'rust/**'
+      - 'docs/gpui-migration.md'
+      - 'tools/test-windows-runtime.ps1'
+      - 'tools/measure-snip-log.ps1'
+      - '.github/workflows/check-gpui-unified-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gpui:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Check formatting of the unified UI and capture modules
+        shell: pwsh
+        run: |
+          rustfmt --edition 2024 --check rust/crates/pinshot-ui-gpui/src/lib.rs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustfmt --edition 2021 --check rust/crates/pinshot/src/snip_session.rs rust/crates/pinshot/src/capture_worker.rs
+      - name: Test the window-ready log summary with synthetic input
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'pinshot-metrics-fixture.log'
+          @(
+            '[2026-01-01 UTC] [I] [pid=100] [app.rs:600] snip SessionId(1) overlay_ready route=native init_ms=5 request_ms=12',
+            '[2026-01-01 UTC] [I] [pid=100] [app.rs:600] snip SessionId(2) overlay_ready route=native init_ms=5 request_ms=30',
+            '[2026-01-01 UTC] [I] [pid=100] [app.rs:600] snip SessionId(2) overlay_ready route=native init_ms=5 request_ms=30',
+            '[2026-01-01 UTC] [I] [pid=200] [app.rs:600] snip SessionId(1) overlay_ready route=gpui request_ms=50'
+          ) | Set-Content -LiteralPath $log
+          $rows = @(./tools/measure-snip-log.ps1 -LogPath $log -ProcessId 100,200)
+          if ($rows[0].Samples -ne 2 -or $rows[0].P50 -ne 12 -or $rows[0].P95 -ne 30 -or $rows[1].P95 -ne 50) {
+            throw 'Unexpected synthetic timing summary'
+          }
+      - name: Test Windows host and workspace with GPUI enabled
+        run: cargo test --locked --manifest-path rust/Cargo.toml --workspace --features pinshot/gpui-ui
+      - name: Build the in-process Windows reference binary
+        run: cargo build --locked --release --manifest-path rust/Cargo.toml -p pinshot --features gpui-ui
+      - name: Audit runtime imports in the test payload
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path gpui-validation -Force | Out-Null
+          Copy-Item rust/target/release/pinshot.exe gpui-validation/
+          # App-local MSVC runtime from the supported Visual Studio redistribution directory.
+          $crt = Get-ChildItem -LiteralPath (Join-Path $env:VCToolsRedistDir 'x64') -Directory -Filter 'Microsoft.VC*.CRT' |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'vcruntime140.dll') } | Select-Object -First 1
+          if (-not $crt) { throw 'MSVC x64 redistributable CRT not found' }
+          Copy-Item -LiteralPath (Join-Path $crt.FullName 'vcruntime140.dll') -Destination gpui-validation/
+          if (Test-Path -LiteralPath 'packaging/licenses') {
+            New-Item -ItemType Directory -Path gpui-validation/licenses -Force | Out-Null
+            Copy-Item -LiteralPath 'packaging/licenses' -Destination 'gpui-validation/licenses/runtime' -Recurse
+          }
+          Copy-Item docs/gpui-migration.md gpui-validation/README.md
+          Copy-Item tools/measure-snip-log.ps1 gpui-validation/
+          Copy-Item rust/LICENSE gpui-validation/LICENSE
+          Copy-Item docs/third-party.md gpui-validation/THIRD-PARTY.md
+          $src = Join-Path $env:USERPROFILE '.cargo/registry/src'
+          Get-ChildItem -LiteralPath $src -Recurse -File | Where-Object {
+            $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE|ThirdPartyNotices)([.-]|$)'
+          } | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath($src, $_.FullName)
+            $destination = Join-Path 'gpui-validation/licenses' $relative
+            New-Item -ItemType Directory -Path (Split-Path $destination) -Force | Out-Null
+            Copy-Item -LiteralPath $_.FullName -Destination $destination
+          }
+          if (-not (Get-ChildItem gpui-validation/licenses -Recurse -File -Filter 'LICENSE-APACHE' |
+            Where-Object FullName -Match 'gpui-0[.]3[.]0')) { throw 'GPUI license missing from validation artifact' }
+          ./tools/test-windows-runtime.ps1 -PayloadDir gpui-validation -Dumpbin (Get-Command dumpbin.exe).Source
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinshot-gpui-in-process-windows-validation
+          path: gpui-validation/
+          if-no-files-found: error

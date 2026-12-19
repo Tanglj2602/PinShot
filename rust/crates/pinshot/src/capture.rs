@@ -10,8 +10,6 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
 use std::time::Instant;
 
 use pinshot_core::geom::Rect;
@@ -40,7 +38,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFOEXW, RGBQUAD, ROP_CODE, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetDesktopWindow, GetSystemMetrics, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -70,9 +68,7 @@ impl Capture {
     /// writes the composed buffer to `%TEMP%\pinshot-capture.png`.
     pub fn grab(dump: bool) -> Result<Self, String> {
         let t0 = Instant::now();
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        initialize_capture_thread();
         let cap = grab_with_fallback(dump, false);
         crate::logutil::ms("capture grab", t0);
         cap
@@ -83,24 +79,16 @@ impl Capture {
     /// before composing the image shown to the user.
     pub fn grab_fresh(dump: bool) -> Result<Self, String> {
         let t0 = Instant::now();
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        initialize_capture_thread();
         let cap = grab_with_fallback(dump, true);
         crate::logutil::ms("capture grab fresh", t0);
         cap
     }
 
-    /// Warm the DXGI duplicator on the UI thread so the first F1 is not a
+    /// Warm the DXGI duplicator on the capture thread so the first F1 is not a
     /// D3D11CreateDevice + DuplicateOutput stall.
     pub fn prefetch() -> bool {
-        if dxgi_disabled().load(Ordering::Acquire) {
-            crate::logutil::log_at("trace", "dxgi prefetch skipped: disabled after previous loss");
-            return false;
-        }
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        initialize_capture_thread();
         let t0 = Instant::now();
         let ok = match grab_dxgi(false) {
             Ok(frames) => {
@@ -121,7 +109,7 @@ impl Capture {
         ok
     }
 
-    /// Drop the standing DXGI session after the overlay closes. Each output
+    /// Drop the standing DXGI session when the capture worker is idle. Each output
     /// keeps a full-desktop RGBA `last` frame plus D3D staging textures;
     /// leaving that alive is ~200MB in Task Manager while the tray is idle.
     pub fn release_idle() {
@@ -138,9 +126,7 @@ impl Capture {
 fn grab_with_fallback(dump: bool, discard_dxgi_frame: bool) -> Result<Capture, String> {
     let mut tried: Vec<String> = Vec::new();
 
-    if dxgi_disabled().load(Ordering::Acquire) {
-        tried.push("dxgi: disabled after previous loss".into());
-    } else {
+    {
         let t_dxgi = Instant::now();
         let dxgi = grab_dxgi(discard_dxgi_frame);
         crate::logutil::ms("capture dxgi", t_dxgi);
@@ -191,7 +177,7 @@ fn finish_ok(cap: Capture, dump: bool, tried: &[String]) -> Result<Capture, Stri
         cap.composed.width,
         cap.composed.height,
     ));
-    if dump || std::env::var_os("PINSHOT_DUMP_CAPTURE").is_some() {
+    if dump {
         dump_capture(&cap);
     }
     Ok(cap)
@@ -457,16 +443,27 @@ fn grab_printwindow() -> Result<ScreenFrame, String> {
     }
 }
 
-// Immediate D3D context is not free-threaded — keep the session on the UI thread.
+struct CaptureApartment(bool);
+
+impl Drop for CaptureApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize(); }
+        }
+    }
+}
+
 thread_local! {
+    static CAPTURE_APARTMENT: CaptureApartment = CaptureApartment(
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() }
+    );
+    // The immediate context is not free-threaded; initialization order also
+    // ensures this session drops before COM uninitializes.
     static DXGI: RefCell<Option<DxgiDup>> = const { RefCell::new(None) };
 }
 
-// Avoid retrying a lost Desktop Duplication session on the UI path. Virtual
-// displays can take seconds to recreate it, which freezes mouse interaction.
-fn dxgi_disabled() -> &'static AtomicBool {
-    static DISABLED: OnceLock<AtomicBool> = OnceLock::new();
-    DISABLED.get_or_init(|| AtomicBool::new(false))
+fn initialize_capture_thread() {
+    CAPTURE_APARTMENT.with(|_| {});
 }
 
 struct DxgiOutput {
@@ -574,47 +571,39 @@ impl DxgiDup {
 }
 
 fn grab_dxgi(discard_first: bool) -> Result<Vec<ScreenFrame>, String> {
-    if dxgi_disabled().load(Ordering::Acquire) {
-        return Err("disabled after previous loss".into());
-    }
     DXGI.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let mut last_err = String::from("dxgi");
-        for attempt in 0..2 {
-            if slot.is_none() {
-                let t_open = Instant::now();
-                match DxgiDup::open() {
-                    Ok(dup) => {
-                        crate::logutil::ms("dxgi open", t_open);
-                        crate::logutil::log(&format!("dxgi outputs={}", dup.outputs.len()));
-                        *slot = Some(dup);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            let t_acq = Instant::now();
+        if slot.is_none() {
+            let t_open = Instant::now();
+            let dup = DxgiDup::open()?;
+            crate::logutil::ms("dxgi open", t_open);
+            crate::logutil::log(&format!("dxgi outputs={}", dup.outputs.len()));
+            *slot = Some(dup);
+        }
+        let dup = slot.as_mut().expect("initialized above");
+        let t_acq = Instant::now();
+        let result = (|| {
             if discard_first {
                 crate::logutil::log_at("trace", "dxgi discard stale resnip frame");
-                let _ = slot.as_mut().unwrap().grab_frames();
+                let _ = dup.grab_frames()?;
             }
-            match slot.as_mut().unwrap().grab_frames() {
-                Ok(frames) => {
-                    crate::logutil::ms("dxgi acquire", t_acq);
-                    for out in &mut slot.as_mut().unwrap().outputs {
-                        out.last = None;
-                    }
-                    return Ok(frames);
+            dup.grab_frames()
+        })();
+        crate::logutil::ms("dxgi acquire", t_acq);
+        match result {
+            Ok(frames) => {
+                for out in &mut dup.outputs {
+                    out.last = None;
                 }
-                Err(e) => {
-                    crate::logutil::log(&format!("dxgi disabled after {e}"));
-                    last_err = e;
-                    *slot = None;
-                    dxgi_disabled().store(true, Ordering::Release);
-                    break;
-                }
+                Ok(frames)
+            }
+            Err(err) => {
+                // Use GDI for this request, but do not permanently disable
+                // DXGI after lock/unlock, device loss or display changes.
+                *slot = None;
+                Err(err)
             }
         }
-        Err(last_err)
     })
 }
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pinshot-core", "crates/pinshot"]
+members = ["crates/pinshot-core", "crates/pinshot", "crates/pinshot-ui-gpui"]
 
 [workspace.package]
 version = "0.3.3"

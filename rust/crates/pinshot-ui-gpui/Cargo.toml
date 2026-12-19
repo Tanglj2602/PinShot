@@ -1,0 +1,17 @@
+[package]
+name = "pinshot-ui-gpui"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+publish = false
+
+[dependencies]
+pinshot-core.workspace = true
+tiny-skia.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+gpui = "=0.3.0"
+gpui_platform_windows = "=0.3.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+smallvec = "1"
+unicode-segmentation = "1.12"

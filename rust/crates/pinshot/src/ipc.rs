@@ -26,8 +26,16 @@ const PIPE: &str = r"\\.\pipe\PinShotIpc";
 const MUTEX: &str = r"Local\PinShot.SingleInstance";
 
 pub enum Boot {
-    Primary(HANDLE),
+    Primary(PrimaryInstance),
     Forwarded,
+}
+
+pub struct PrimaryInstance(HANDLE);
+
+impl Drop for PrimaryInstance {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self.0); }
+    }
 }
 
 pub fn claim_or_forward(cmd: &str) -> Result<Boot, String> {
@@ -39,7 +47,7 @@ pub fn claim_or_forward(cmd: &str) -> Result<Boot, String> {
             send(cmd)?;
             return Ok(Boot::Forwarded);
         }
-        Ok(Boot::Primary(mtx))
+        Ok(Boot::Primary(PrimaryInstance(mtx)))
     }
 }
 

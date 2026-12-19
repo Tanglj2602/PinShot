@@ -37,14 +37,18 @@ impl OutputService<'_> {
     }
 
     pub fn save_path(&self, img: &Raster) -> Result<Option<String>, String> {
+        let Some(path) = self.pick_save_path() else {
+            return Ok(None);
+        };
+        save_atomic(img, &path, self.0.image_quality)?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    }
+
+    pub fn pick_save_path(&self) -> Option<std::path::PathBuf> {
         let cfg = self.0;
         let filename = pinshot_core::config::expand_save_filename(&cfg.save_filename_format);
         let suggested = std::path::Path::new(cfg.quick_save_folder.trim()).join(filename);
-        let Some(path) = crate::dialog::save_path(&suggested.to_string_lossy()) else {
-            return Ok(None);
-        };
-        save_atomic(img, std::path::Path::new(&path), cfg.image_quality)?;
-        Ok(Some(path))
+        crate::dialog::save_path(&suggested.to_string_lossy()).map(std::path::PathBuf::from)
     }
 
     pub fn copy(img: &Raster) -> Result<bool, String> {
@@ -53,7 +57,7 @@ impl OutputService<'_> {
 }
 
 /// A failed encode must leave the user's previous file intact.
-fn save_atomic(img: &Raster, path: &std::path::Path, quality: u8) -> Result<(), String> {
+pub(crate) fn save_atomic(img: &Raster, path: &std::path::Path, quality: u8) -> Result<(), String> {
     use std::{
         fs,
         sync::atomic::{AtomicU64, Ordering},

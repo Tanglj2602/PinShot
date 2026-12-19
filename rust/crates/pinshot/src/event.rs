@@ -7,6 +7,25 @@ use winit::window::WindowId;
 #[derive(Clone, Debug)]
 pub enum AppEvent {
     Hotkey(Command),
+    #[cfg(windows)]
+    CaptureDone(crate::snip_session::SessionId, Result<crate::capture::Capture, String>),
+    #[cfg(all(windows, feature = "gpui-ui"))]
+    GpuiReady(crate::snip_session::SessionId),
+    #[cfg(all(windows, feature = "gpui-ui"))]
+    GpuiEditing(crate::snip_session::SessionId),
+    #[cfg(all(windows, feature = "gpui-ui"))]
+    GpuiClosed(crate::snip_session::SessionId, Result<(), String>),
+    #[cfg(all(windows, feature = "gpui-ui"))]
+    GpuiOutput {
+        id: crate::snip_session::SessionId,
+        action: pinshot_ui_gpui::OutputAction,
+        image: pinshot_core::raster::Raster,
+        pos: (i32, i32),
+        deadline: std::time::Instant,
+        response: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    #[cfg(all(windows, feature = "gpui-ui"))]
+    GpuiSettingsClosed(Result<bool, String>),
     Tray(TrayCmd),
     PrefsApplied(Config),
     RaisePrefs,

@@ -92,3 +92,26 @@ pub fn save_raster(img: &pinshot_core::raster::Raster, path: &str, jpeg_q: u8) -
     }
     Ok(())
 }
+
+/// Keep the event loop responsive even when the warning remains open. One
+/// warning per process is enough; the restored tray can immediately retry.
+pub(crate) fn notify_snip_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK};
+    static SHOWING: AtomicBool = AtomicBool::new(false);
+    if SHOWING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let body = crate::prefs::privacy_label(
+        "Screenshot failed. PinShot is still running. Try F1 or use the tray icon to retry.",
+        "截图失败，PinShot 仍在运行。请按 F1 或点击托盘图标重试。",
+    );
+    if std::thread::Builder::new().name("pinshot-warning".into()).spawn(move || {
+        let body = wide(&body);
+        let title = wide("PinShot");
+        unsafe { MessageBoxW(HWND::default(), pcw(&body), pcw(&title), MB_OK | MB_ICONWARNING); }
+        SHOWING.store(false, Ordering::Release);
+    }).is_err() {
+        SHOWING.store(false, Ordering::Release);
+    }
+}

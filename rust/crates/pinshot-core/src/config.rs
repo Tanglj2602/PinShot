@@ -3,6 +3,7 @@
 use crate::i18n::Lang;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -250,7 +251,7 @@ impl Config {
     }
 
     pub fn from_toml(s: &str) -> Result<Self, ConfigError> {
-        let cfg: Config = toml::from_str(s).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let cfg: Config = toml::from_str(s).map_err(|e| ConfigError::Parse(e.message().to_owned()))?;
         Ok(cfg.validate())
     }
 
@@ -263,14 +264,88 @@ impl Config {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| ConfigError::Io(e.to_string()))?;
-        }
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, self.to_toml()?).map_err(|e| ConfigError::Io(e.to_string()))?;
-        fs::rename(&tmp, path).map_err(|e| ConfigError::Io(e.to_string()))?;
-        Ok(())
+        let _lock = config_lock(path)?;
+        self.write_locked(path)
     }
+
+    /// Merge edits against the latest on-disk revision. No values (especially
+    /// translation credentials) are included in conflict diagnostics.
+    pub fn save_changes_to(&self, base: &Self, path: &Path) -> Result<Self, ConfigError> {
+        let _lock = config_lock(path)?;
+        let current = Self::load_from(path)?;
+        let base_tree = config_value(base)?;
+        let draft_tree = config_value(self)?;
+        let current_tree = config_value(&current)?;
+        let merged = merge_config_value("", Some(&base_tree), Some(&draft_tree), Some(&current_tree))?
+            .ok_or_else(|| ConfigError::Parse("missing merged settings".into()))?;
+        let merged: Self = merged.try_into().map_err(|e: toml::de::Error| ConfigError::Parse(e.message().to_owned()))?;
+        let merged = merged.validate();
+        if !crate::hotkey::find_conflicts(&crate::hotkey::bindings_from_config(&merged)).is_empty() {
+            return Err(ConfigError::Conflict("hotkeys".into()));
+        }
+        if merged != current { merged.write_locked(path)?; }
+        Ok(merged)
+    }
+
+    fn write_locked(&self, path: &Path) -> Result<(), ConfigError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let bytes = self.to_toml()?;
+        let (tmp, mut file) = loop {
+            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_extension(format!("toml.{}-{nonce}.tmp", std::process::id()));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => break (tmp, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(ConfigError::Io(e.to_string())),
+            }
+        };
+        let result = file.write_all(bytes.as_bytes()).and_then(|()| file.sync_all());
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() { let _ = fs::remove_file(&tmp); }
+        result.map_err(|e| ConfigError::Io(e.to_string()))
+    }
+}
+
+fn config_lock(path: &Path) -> Result<fs::File, ConfigError> {
+    // The lock file is intentionally not unlinked: deleting it would allow
+    // another writer to lock a different inode while this one is still held.
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(dir).map_err(|e| ConfigError::Io(e.to_string()))?;
+    }
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path.with_extension("toml.lock")).map_err(|e| ConfigError::Io(e.to_string()))?;
+    // UI callers should immediately report a competing write, not wait on disk.
+    fs2::FileExt::try_lock_exclusive(&lock).map_err(|e| ConfigError::Io(e.to_string()))?;
+    Ok(lock)
+}
+
+fn config_value(cfg: &Config) -> Result<toml::Value, ConfigError> {
+    toml::Value::try_from(cfg).map_err(|e| ConfigError::Serialize(e.to_string()))
+}
+
+fn merge_config_value(
+    path: &str,
+    base: Option<&toml::Value>,
+    draft: Option<&toml::Value>,
+    current: Option<&toml::Value>,
+) -> Result<Option<toml::Value>, ConfigError> {
+    use toml::Value::Table;
+    if draft == base { return Ok(current.cloned()); }
+    if current == base || current == draft { return Ok(draft.cloned()); }
+    if let (Some(Table(a)), Some(Table(b)), Some(Table(c))) = (base, draft, current) {
+        let keys: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).chain(c.keys()).collect();
+        let mut out = toml::Table::new();
+        for key in keys {
+            let key_path = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+            if let Some(value) = merge_config_value(&key_path, a.get(key), b.get(key), c.get(key))? {
+                out.insert(key.clone(), value);
+            }
+        }
+        return Ok(Some(Table(out)));
+    }
+    Err(ConfigError::Conflict(path.into()))
 }
 
 fn default_pictures_dir() -> String {
@@ -334,6 +409,8 @@ pub enum ConfigError {
     Parse(String),
     #[error("config serialize: {0}")]
     Serialize(String),
+    #[error("setting changed concurrently: {0}")]
+    Conflict(String),
 }
 
 /// `%APPDATA%\PinShot` on Windows; `$XDG_CONFIG_HOME/PinShot` elsewhere (tests).
@@ -405,19 +482,90 @@ pub fn save(cfg: &Config) -> Result<(), ConfigError> {
 }
 
 /// Record an update check without persisting a stale UI draft or app snapshot.
+pub fn save_changes(base: &Config, draft: &Config) -> Result<Config, ConfigError> {
+    draft.save_changes_to(base, &config_path())
+}
+
 pub fn record_update_check(unix: i64) -> Result<(), ConfigError> {
     record_update_check_at(&config_path(), unix)
 }
 
 fn record_update_check_at(path: &Path, unix: i64) -> Result<(), ConfigError> {
+    let _lock = config_lock(path)?;
     let mut cfg = Config::load_from(path)?;
     cfg.update.last_check_unix = unix;
-    cfg.save_to(path)
+    cfg.write_locked(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn competing_writer_leaves_previous_file_intact() {
+        let path = temp_path();
+        let original = Config::default();
+        original.save_to(&path).unwrap();
+        let hold = config_lock(&path).unwrap();
+        let mut draft = original.clone();
+        draft.image_quality = 80;
+        assert!(draft.save_changes_to(&original, &path).is_err());
+        assert_eq!(Config::load_from(&path).unwrap(), original);
+        drop(hold);
+        assert_eq!(draft.save_changes_to(&original, &path).unwrap(), draft);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(path.with_extension("toml.lock")).unwrap();
+    }
+
+    #[test]
+    fn same_field_stale_edit_rejected_without_overwriting_other_fields() {
+        let path = temp_path();
+        let original = Config::default();
+        original.save_to(&path).unwrap();
+        let mut first = original.clone();
+        first.theme = "dark".into();
+        first.translate.api_key = "synthetic-do-not-log".into();
+        first.save_changes_to(&original, &path).unwrap();
+        let mut second = original.clone();
+        second.theme = "light".into();
+        let err = second.save_changes_to(&original, &path).unwrap_err();
+        assert!(matches!(err, ConfigError::Conflict(ref key) if key == "theme"));
+        assert!(!err.to_string().contains("synthetic"));
+        assert_eq!(Config::load_from(&path).unwrap(), first);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(path.with_extension("toml.lock")).unwrap();
+    }
+
+    #[test]
+    fn merges_independent_changes_including_nested_update_preferences() {
+        let path = temp_path();
+        let original = Config::default();
+        original.save_to(&path).unwrap();
+        record_update_check_at(&path, 34_567).unwrap();
+        let mut draft = original.clone();
+        draft.image_quality = 75;
+        let saved = draft.save_changes_to(&original, &path).unwrap();
+        assert_eq!(saved.update.last_check_unix, 34_567);
+        assert_eq!(saved.image_quality, 75);
+        assert_eq!(Config::load_from(&path).unwrap(), saved);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(path.with_extension("toml.lock")).unwrap();
+    }
+
+    #[test]
+    fn combined_hotkey_conflict_never_replaces_configuration() {
+        let path = temp_path();
+        let original = Config::default();
+        let mut live = original.clone();
+        live.hotkey_snip = "Ctrl+F10".into();
+        live.save_to(&path).unwrap();
+        let mut draft = original.clone();
+        draft.hotkey_pin = "Ctrl+F10".into();
+        assert!(matches!(draft.save_changes_to(&original, &path), Err(ConfigError::Conflict(ref key)) if key == "hotkeys"));
+        assert_eq!(Config::load_from(&path).unwrap(), live);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(path.with_extension("toml.lock")).unwrap();
+    }
 
     #[test]
     fn log_levels_load_old_configs_and_roundtrip() {
@@ -467,7 +615,7 @@ mod tests {
 
     fn temp_path() -> PathBuf {
         let n = N.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!("pinshot-core-cfg-{n}.toml"))
+        std::env::temp_dir().join(format!("pinshot-core-cfg-{}-{n}.toml", std::process::id()))
     }
 
     #[test]
