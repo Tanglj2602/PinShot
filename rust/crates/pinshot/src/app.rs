@@ -523,9 +523,16 @@ impl App {
                 self.snip_phase = SnipPhase::Idle;
             }
         }
-        #[cfg(windows)]
+        // Capture or overlay initialization failed. Undo prepare_capture_hide
+        // so the application does not disappear from the tray on failure.
         if self.snip_phase == SnipPhase::Idle {
-            self.dxgi_idle_at = Some(Instant::now() + Duration::from_secs(15));
+            self.restore_fallback_if_needed();
+            if let Some(tray) = &self.tray {
+                tray.show_icon();
+            }
+            #[cfg(windows)]
+            { self.dxgi_idle_at = Some(Instant::now() + Duration::from_secs(15)); }
+            crate::logutil::error("snip initialization failed; restored tray and returned to idle");
         }
         crate::logutil::ms("begin_snip total", t0);
     }
