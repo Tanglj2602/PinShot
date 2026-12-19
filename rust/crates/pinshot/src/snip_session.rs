@@ -23,7 +23,10 @@ pub(crate) struct Session {
 
 impl Default for Session {
     fn default() -> Self {
-        Self { phase: Idle, serial: 0 }
+        Self {
+            phase: Idle,
+            serial: 0,
+        }
     }
 }
 
@@ -47,13 +50,15 @@ impl Session {
 
     pub(crate) fn transition(&mut self, id: SessionId, to: Phase) -> bool {
         if self.id() != Some(id)
-            || !matches!((self.phase, to),
+            || !matches!(
+                (self.phase, to),
                 (Preparing, Capturing)
-                | (Capturing, Selecting)
-                | (Selecting, Editing)
-                | (Editing, Selecting)
-                | (Selecting | Editing, Outputting)
-                | (Outputting, Selecting | Editing))
+                    | (Capturing, Selecting)
+                    | (Selecting, Editing)
+                    | (Editing, Selecting)
+                    | (Selecting | Editing, Outputting)
+                    | (Outputting, Selecting | Editing)
+            )
         {
             return false;
         }

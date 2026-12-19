@@ -1,0 +1,57 @@
+name: check-gpui-unified-windows
+on:
+  pull_request:
+    paths:
+      - 'rust/**'
+      - 'docs/gpui-migration.md'
+      - 'tools/test-windows-runtime.ps1'
+      - '.github/workflows/check-gpui-unified-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gpui:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Check formatting of the unified UI and capture modules
+        shell: pwsh
+        run: |
+          rustfmt --edition 2024 --check rust/crates/pinshot-ui-gpui/src/lib.rs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustfmt --edition 2021 --check rust/crates/pinshot/src/snip_session.rs rust/crates/pinshot/src/capture_worker.rs
+      - name: Test Windows host and workspace with GPUI enabled
+        run: cargo test --locked --manifest-path rust/Cargo.toml --workspace --features pinshot/gpui-ui
+      - name: Build the in-process Windows reference binary
+        run: cargo build --locked --release --manifest-path rust/Cargo.toml -p pinshot --features gpui-ui
+      - name: Audit runtime imports in the test payload
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path gpui-validation -Force | Out-Null
+          Copy-Item rust/target/release/pinshot.exe gpui-validation/
+          Copy-Item docs/gpui-migration.md gpui-validation/README.md
+          Copy-Item rust/LICENSE gpui-validation/LICENSE
+          Copy-Item docs/third-party.md gpui-validation/THIRD-PARTY.md
+          $src = Join-Path $env:USERPROFILE '.cargo/registry/src'
+          Get-ChildItem -LiteralPath $src -Recurse -File | Where-Object {
+            $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE|ThirdPartyNotices)([.-]|$)'
+          } | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath($src, $_.FullName)
+            $destination = Join-Path 'gpui-validation/licenses' $relative
+            New-Item -ItemType Directory -Path (Split-Path $destination) -Force | Out-Null
+            Copy-Item -LiteralPath $_.FullName -Destination $destination
+          }
+          if (-not (Get-ChildItem gpui-validation/licenses -Recurse -File -Filter 'LICENSE-APACHE' |
+            Where-Object FullName -Match 'gpui-0[.]3[.]0')) { throw 'GPUI license missing from validation artifact' }
+          ./tools/test-windows-runtime.ps1 -PayloadDir gpui-validation -Dumpbin (Get-Command dumpbin.exe).Source
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinshot-gpui-in-process-windows-validation
+          path: gpui-validation/
+          if-no-files-found: error

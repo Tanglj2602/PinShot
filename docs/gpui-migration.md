@@ -20,3 +20,24 @@
 - 状态机给每次截图独立编号。采集截止、初始化错误、取消或关闭浮层会恢复桌面入口；晚到结果不能打开新浮层。保存取消和输出失败保留编辑会话。Linux 仍走原有同步 X11 捕获。
 - 这不是 F1 故障根因复现。需要真实 Windows：启动时保存 PID，在非敏感网格上按 F1、Esc、快速重复，从托盘重试；失败时确认进程是否在、托盘是否在，提供 Windows build、时间、触发方式以及 `%APPDATA%\PinShot\pinshot-YYYY-MM-DD.txt` 对应脱敏日志。如进程退出，查看事件查看器“应用程序”里的模块及异常代码。不共享图像、OCR 数据或密钥。
 - 本机（Linux）：独立会话测试 4/4；`cargo test --locked --manifest-path rust/Cargo.toml -p pinshot-core --lib` 253 通过、2 忽略。Windows 交叉检查在 `ring` 构建阶段找不到 MSVC 的 `lib.exe`，此结果不代表 Windows 构建通过或失败；由 Windows CI 检查。性能基线与 Windows 桌面验收仍未进行。
+
+## P1/P2 第二批：统一进程 GPUI 验证路径
+
+- 正式 Rust workspace 新增 `pinshot-ui-gpui`，固定 GPUI 0.3.0。需显式启用 `gpui-ui` feature。验证模式 `pinshot.exe --gpui-hotkey` 走普通 F1/托盘入口，在同一进程把原生采集帧交给 GPUI UI 线程，无 sibling EXE、标准输出传图或截图临时文件。GPUI 启动返回错误时恢复托盘，余下进程生命周期继续使用原生界面。默认启动和 Lite 没切换。
+- 首次框选前全屏 CPU 缓冲移动到 GPUI 的共享图像对象；鼠标移动复用同一图像，四块遮罩只重绘图层。确认时才为选区分配编辑缓冲。GPUI 这一路已接手动框选、按预采集窗口矩形选择、现有基础标注与中文输入组件、撤销重做、使用原有剪贴板和保存对话框；编码及文件写入在后台。取消保存不丢选区。尚未迁移原生历史、贴图、设置、UIA 控件命中、完整标注选项、跨屏物理覆盖、重裁剪、放大镜及取色等，不以验证入口替代完整版。
+- 几何/像素单测覆盖负原点窗口、反向小数拖动、窗口优先级和裁切、BGRA 通道及短缓冲拒绝。GNU 目标的 Windows 交叉检查仅验证 Rust 类型/依赖，不是 MSVC 发布包或桌面验收。P4 尚无真实机器数据。
+
+### 实机首验（仅验证包；不要覆盖或卸载已安装版本）
+
+1. 退出已运行的 PinShot 托盘（避免启动命令转发到旧实例）。在一个新 PowerShell 会话内设置隔离目录：
+
+   ```powershell
+   $scratch = Join-Path $env:TEMP ("PinShotAcceptance-" + [guid]::NewGuid())
+   $env:PINSHOT_CONFIG_DIR = Join-Path $scratch 'config'
+   $env:PINSHOT_DATA_DIR = Join-Path $scratch 'data'
+   .\pinshot.exe --debug --gpui-hotkey
+   ```
+
+2. 用不含隐私的窗口按 F1，拖选或点选一个高亮窗口；确认后标注 `测试 123`、保存至自己选择的位置并打开图片。另测取消保存、Esc、关闭编辑器后托盘和再次 F1；默认原生界面用同一程序不加 `--gpui-hotkey` 测。
+3. 退出后，在同一个隔离会话设置 `$env:PINSHOT_DIAGNOSTIC_SNIP_FAULT='capture'`，启动 `.\pinshot.exe --debug`。第一次截图应报错但不退出，第二次应允许重试。退出后改为 `'overlay'` 重做。此变量只在 `--debug` 下被采纳，每次启动只故障注入一次。验证后用 `Remove-Item Env:PINSHOT_DIAGNOSTIC_SNIP_FAULT` 清除该会话变量。
+4. 做同机热键对比时，用同一版、同布局分别启动默认模式与 GPUI 验证模式；清空截图会话而不是用户实际数据。日志中的 `overlay_ready ... request_ms=` 只记录软件建立窗口的时刻，不等于实际首帧已经显示。P50/P95 需按计划以可见且可操作首帧测量；也记录 Private Bytes、Working Set 和 100 次取消后的趋势。当前没有基线数据。

@@ -7,6 +7,7 @@
 | 类别 | 主要组件 | 范围 |
 | --- | --- | --- |
 | 窗口与界面 | winit、softbuffer、egui／eframe | 两版 |
+| Windows GPUI 验证 | GPUI 及 Windows 平台组件（Apache-2.0） | 显式启用 `gpui-ui` 的测试构建 |
 | 图像与渲染 | tiny-skia、fontdue、image 等 | 两版 |
 | OCR 推理 | paddle-ocr-rs、ort、ONNX Runtime | 完整版 OCR 构建 |
 | GPU OCR | CUDA、DirectML 或 WebGPU 相关组件 | 仅对应 feature 构建 |

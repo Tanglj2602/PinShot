@@ -12,6 +12,18 @@ fn main() {
     }
     let _diagnostics = FlushDiagnostics;
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--gpui-snip") {
+        #[cfg(all(windows, feature = "gpui-ui"))]
+        let result = pinshot::run_gpui_snip(&args);
+        #[cfg(not(all(windows, feature = "gpui-ui")))]
+        let result: Result<(), String> = Err("This build does not include the Windows GPUI validation entry".into());
+        if let Err(error) = result {
+            pinshot::init_diagnostics(&args);
+            pinshot::report_runtime_error("gpui-snip", &error);
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--edition") {
         pinshot::logutil_ensure();
         println!("{}", if cfg!(feature = "lite") { "lite" } else { "full" });

@@ -10,7 +10,7 @@ Set-StrictMode -Version Latest
 $systemDlls = @(
     'advapi32.dll', 'avrt.dll', 'bcrypt.dll', 'bcryptprimitives.dll',
     'cfgmgr32.dll', 'combase.dll', 'comctl32.dll', 'comdlg32.dll', 'crypt32.dll',
-    'd3d11.dll', 'd3d12.dll', 'dbghelp.dll', 'dnsapi.dll', 'dwmapi.dll',
+    'd3d11.dll', 'd3d12.dll', 'dbghelp.dll', 'dcomp.dll', 'dnsapi.dll', 'dwmapi.dll',
     'dxcore.dll', 'dxgi.dll', 'gdi32.dll', 'imm32.dll', 'iphlpapi.dll',
     'kernel32.dll', 'kernelbase.dll', 'msimg32.dll', 'msvcrt.dll', 'ncrypt.dll',
     'normaliz.dll', 'ntdll.dll', 'ole32.dll', 'oleaut32.dll', 'opengl32.dll',

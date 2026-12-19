@@ -60,7 +60,10 @@ impl CaptureWorker {
                         job.id,
                         start.elapsed().as_millis()
                     ));
-                    if proxy.send_event(AppEvent::CaptureDone(job.id, result)).is_err() {
+                    if proxy
+                        .send_event(AppEvent::CaptureDone(job.id, result))
+                        .is_err()
+                    {
                         break;
                     }
                 }

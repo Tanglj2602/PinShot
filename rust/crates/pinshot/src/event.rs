@@ -9,6 +9,12 @@ pub enum AppEvent {
     Hotkey(Command),
     #[cfg(windows)]
     CaptureDone(crate::snip_session::SessionId, Result<crate::capture::Capture, String>),
+    #[cfg(all(windows, feature = "gpui-ui"))]
+    GpuiReady(crate::snip_session::SessionId),
+    #[cfg(all(windows, feature = "gpui-ui"))]
+    GpuiEditing(crate::snip_session::SessionId),
+    #[cfg(all(windows, feature = "gpui-ui"))]
+    GpuiClosed(crate::snip_session::SessionId, Result<(), String>),
     Tray(TrayCmd),
     PrefsApplied(Config),
     RaisePrefs,

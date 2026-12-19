@@ -103,6 +103,18 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         pins_hidden: false,
         snip: SnipSchedule::default(),
         snip_session: Session::default(),
+        #[cfg(all(windows, feature = "gpui-ui"))]
+        gpui_hotkey: args.iter().any(|arg| arg == "--gpui-hotkey"),
+        #[cfg(all(windows, feature = "gpui-ui"))]
+        gpui_active: false,
+        #[cfg(windows)]
+        diagnostic_snip_fault: if args.iter().any(|arg| arg == "--debug") {
+            match std::env::var("PINSHOT_DIAGNOSTIC_SNIP_FAULT").as_deref() {
+                Ok("capture") => Some(SnipFault::Capture),
+                Ok("overlay") => Some(SnipFault::Overlay),
+                _ => None,
+            }
+        } else { None },
         #[cfg(windows)]
         capture_worker: capture_worker.ok(),
         #[cfg(windows)]
@@ -132,12 +144,33 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     result
 }
 
+#[cfg(all(windows, feature = "gpui-ui"))]
+struct GpuiCompletion {
+    proxy: winit::event_loop::EventLoopProxy<AppEvent>,
+    id: SessionId,
+    result: Option<Result<(), String>>,
+}
+
+#[cfg(all(windows, feature = "gpui-ui"))]
+impl Drop for GpuiCompletion {
+    fn drop(&mut self) {
+        // Only a Rust thread unwinding reaches this guard; not an AV or OOM.
+        let result = self.result.take().unwrap_or_else(|| Err("GPUI thread unwound".into()));
+        let _ = self.proxy.send_event(AppEvent::GpuiClosed(self.id, result));
+    }
+}
+
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+enum SnipFault { Capture, Overlay }
+
 #[derive(Default)]
 struct SnipSchedule {
     at: Option<Instant>,
     translate_next: bool,
     countdown: Option<CountdownWin>,
     countdown_left: u32,
+    requested_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -176,6 +209,12 @@ struct App {
     pins_hidden: bool,
     snip: SnipSchedule,
     snip_session: Session,
+    #[cfg(all(windows, feature = "gpui-ui"))]
+    gpui_hotkey: bool,
+    #[cfg(all(windows, feature = "gpui-ui"))]
+    gpui_active: bool,
+    #[cfg(windows)]
+    diagnostic_snip_fault: Option<SnipFault>,
     #[cfg(windows)]
     capture_worker: Option<crate::capture_worker::CaptureWorker>,
     #[cfg(windows)]
@@ -333,6 +372,8 @@ impl App {
 
     fn request_snip(&mut self, event_loop: &ActiveEventLoop, translate: bool) {
         if cfg!(feature = "lite") && translate { return; }
+        #[cfg(all(windows, feature = "gpui-ui"))]
+        if self.gpui_active { return; }
         if self.snip_session.has_overlay() {
             let closing_resnip = self
                 .overlay
@@ -361,6 +402,7 @@ impl App {
         let Some(id) = self.snip_session.arm() else { return; };
         crate::logutil::log(&format!("snip {id:?} preparing"));
         self.snip.translate_next = translate;
+        self.snip.requested_at = Some(Instant::now());
         let delay = self.cfg.snip_delay;
         if delay > 0 {
             self.snip.countdown_left = delay;
@@ -458,6 +500,11 @@ impl App {
         #[cfg(windows)]
         {
             let _ = event_loop;
+            if self.diagnostic_snip_fault == Some(SnipFault::Capture) {
+                self.diagnostic_snip_fault = None;
+                self.snip_failed(id, "capture", "forced diagnostic fault (one-shot)");
+                return;
+            }
             let fresh = std::mem::take(&mut self.restore.discard_dxgi_frame);
             let request = self.capture_worker.as_ref()
                 .ok_or_else(|| "capture worker unavailable".to_string())
@@ -487,6 +534,11 @@ impl App {
                 return;
             }
             self.capture_deadline = None;
+            if result.is_ok() && self.diagnostic_snip_fault == Some(SnipFault::Overlay) {
+                self.diagnostic_snip_fault = None;
+                self.snip_failed(id, "overlay creation", "forced diagnostic fault (one-shot)");
+                return;
+            }
         }
         let cap = match result {
             Ok(cap) => cap,
@@ -495,6 +547,36 @@ impl App {
                 return;
             }
         };
+        #[cfg(all(windows, feature = "gpui-ui"))]
+        if self.gpui_hotkey && !self.snip.translate_next {
+            let cfg = self.cfg.clone();
+            let proxy = self.proxy.clone();
+            match std::thread::Builder::new().name("pinshot-gpui".into()).spawn(move || {
+                let windows = crate::detect::translated_windows(cap.virtual_origin);
+                let editing_proxy = proxy.clone();
+                let mut completion = GpuiCompletion { proxy, id, result: None };
+                let ready_proxy = completion.proxy.clone();
+                let result = crate::gpui_view(
+                    cap.composed,
+                    windows,
+                    cfg,
+                    move || { let _ = ready_proxy.send_event(AppEvent::GpuiReady(id)); },
+                    move || { let _ = editing_proxy.send_event(AppEvent::GpuiEditing(id)); },
+                );
+                completion.result = Some(result);
+            }) {
+                Ok(_) => {
+                    self.gpui_active = true;
+                    self.snip_session.transition(id, Phase::Selecting);
+                    crate::logutil::log(&format!("snip {id:?} started in-process GPUI"));
+                }
+                Err(err) => {
+                    self.gpui_hotkey = false;
+                    self.snip_failed(id, "GPUI thread startup", &err.to_string());
+                }
+            }
+            return;
+        }
         if self.pending_history.is_none() && !self.cfg.private_mode && self.cfg.history_max > 0 && self.history.entries.is_empty() {
             self.restore_history();
         }
@@ -519,7 +601,11 @@ impl App {
                 ov.pending_history = self.pending_history.take();
                 self.pump_win = Some(ov.window_rc());
                 self.overlay = Some(ov);
-                crate::logutil::log(&format!("snip {id:?} selecting elapsed_ms={}", overlay_started.elapsed().as_millis()));
+                crate::logutil::log(&format!(
+                    "snip {id:?} overlay_ready route=native init_ms={} request_ms={}",
+                    overlay_started.elapsed().as_millis(),
+                    self.snip.requested_at.map_or(0, |t| t.elapsed().as_millis()),
+                ));
             }
             Err(e) => self.snip_failed(id, "overlay creation", &e),
         }
@@ -1419,6 +1505,33 @@ impl App {
             AppEvent::Hotkey(command) => self.handle_hotkey(event_loop, command),
             #[cfg(windows)]
             AppEvent::CaptureDone(id, result) => self.capture_done(event_loop, id, result),
+            #[cfg(all(windows, feature = "gpui-ui"))]
+            AppEvent::GpuiReady(id) => {
+                if self.gpui_active && self.snip_session.id() == Some(id) {
+                    crate::logutil::log(&format!(
+                        "snip {id:?} overlay_ready route=gpui request_ms={}",
+                        self.snip.requested_at.map_or(0, |t| t.elapsed().as_millis()),
+                    ));
+                }
+            }
+            #[cfg(all(windows, feature = "gpui-ui"))]
+            AppEvent::GpuiEditing(id) => {
+                self.snip_session.transition(id, Phase::Editing);
+            }
+            #[cfg(all(windows, feature = "gpui-ui"))]
+            AppEvent::GpuiClosed(id, result) => {
+                if self.gpui_active && self.snip_session.id() == Some(id) {
+                    self.gpui_active = false;
+                    match result {
+                        Ok(()) => self.finish_snip_session(id, true),
+                        Err(err) => {
+                            // Restore the tray and keep the native route available.
+                            self.gpui_hotkey = false;
+                            self.snip_failed(id, "GPUI window", &err);
+                        }
+                    }
+                }
+            }
             AppEvent::Tray(command) => self.handle_tray_command(event_loop, command),
             AppEvent::PrefsApplied(cfg) => self.apply_cfg(cfg),
             AppEvent::RaisePrefs => {

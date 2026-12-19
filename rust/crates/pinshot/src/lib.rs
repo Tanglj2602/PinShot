@@ -79,6 +79,49 @@ mod ipc;
 pub use app::run;
 pub use prefs::run_preferences;
 
+/// Explicit Windows validation path for the in-process GPUI port. The normal
+/// tray/hotkey continues to use the native path until GPUI reaches parity.
+#[cfg(all(windows, feature = "gpui-ui"))]
+pub fn run_gpui_snip(args: &[String]) -> Result<(), String> {
+    logutil::init(args);
+    native::init_process();
+    let cfg = pinshot_core::config::load().map_err(|err| err.to_string())?;
+    pinshot_core::i18n::set_lang(cfg.lang());
+    let cap = capture::Capture::grab(false)?;
+    let windows = detect::translated_windows(cap.virtual_origin);
+    gpui_view(cap.composed, windows, cfg, || {}, || {})
+}
+
+#[cfg(all(windows, feature = "gpui-ui"))]
+fn gpui_view(
+    frame: pinshot_core::raster::Raster,
+    windows: Vec<pinshot_core::geom::Rect>,
+    cfg: pinshot_core::Config,
+    on_ready: impl Fn() + 'static,
+    on_editing: impl Fn() + 'static,
+) -> Result<(), String> {
+    use pinshot_ui_gpui::{OutputAction, OutputJob, SnipView};
+    use std::rc::Rc;
+    pinshot_ui_gpui::run_snip(SnipView {
+        frame,
+        windows,
+        on_ready: Rc::new(on_ready),
+        on_editing: Rc::new(on_editing),
+        output: Rc::new(move |action, image| -> Option<OutputJob> {
+            match action {
+                OutputAction::Copy => Some(Box::new(move || {
+                    output::OutputService::copy(&image).map(|_| ())
+                })),
+                OutputAction::Save => {
+                    let path = output::OutputService(&cfg).pick_save_path()?;
+                    let quality = cfg.image_quality;
+                    Some(Box::new(move || output::save_atomic(&image, &path, quality)))
+                }
+            }
+        }),
+    })
+}
+
 /// Capture the desktop with the application's native backend, without an overlay.
 #[cfg(not(feature = "lite"))]
 pub fn capture_to_file(path: &std::path::Path) -> Result<(), String> {
