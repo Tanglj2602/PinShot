@@ -7,6 +7,8 @@ use winit::window::WindowId;
 #[derive(Clone, Debug)]
 pub enum AppEvent {
     Hotkey(Command),
+    #[cfg(windows)]
+    CaptureDone(crate::snip_session::SessionId, Result<crate::capture::Capture, String>),
     Tray(TrayCmd),
     PrefsApplied(Config),
     RaisePrefs,

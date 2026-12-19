@@ -56,7 +56,7 @@ impl Capture {
 
     fn finish_grab(result: Result<Self, String>, dump: bool) -> Result<Self, String> {
         let cap = result?;
-        if dump || std::env::var("PINSHOT_DUMP_CAPTURE").is_ok() {
+        if dump {
             let path = std::env::temp_dir().join("pinshot-capture.png");
             if let Some(pm) = cap.composed.to_skia() {
                 let _ = pm.save_png(&path);

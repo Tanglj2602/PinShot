@@ -2,6 +2,9 @@
 //! X11 on Linux. `pinshot-core` stays portable.
 
 mod app;
+mod snip_session;
+#[cfg(windows)]
+mod capture_worker;
 mod output;
 #[cfg(not(feature = "lite"))]
 mod automation;

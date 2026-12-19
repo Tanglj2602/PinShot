@@ -535,6 +535,10 @@ impl Overlay {
         self.live_shot = None;
     }
 
+    pub fn has_selection(&self) -> bool {
+        self.sel.has_sel()
+    }
+
     pub fn peek_result(&self) -> Option<&OverlayResult> {
         self.result.as_ref()
     }
@@ -1542,7 +1546,7 @@ impl Overlay {
                 }
                 WindowEvent::RedrawRequested => self.redraw(),
                 WindowEvent::CloseRequested => {
-                    crate::logutil::log("overlay CloseRequested ignored");
+                    self.cancel();
                 }
                 _ => {}
             }
@@ -1638,7 +1642,7 @@ impl Overlay {
             }
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::CloseRequested => {
-                crate::logutil::log("overlay CloseRequested ignored");
+                self.cancel();
             }
             _ => {}
         }

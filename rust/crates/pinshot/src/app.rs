@@ -28,6 +28,7 @@ use crate::fallback::FallbackWin;
 use crate::native::{self, HotkeyHost};
 use crate::overlay::{Overlay, OverlayResult};
 use crate::pin::PinWin;
+use crate::snip_session::{Phase, Session, SessionId};
 use crate::prefs;
 use crate::tray::Tray;
 use crate::translate_popup::TranslatePopup;
@@ -35,18 +36,17 @@ use crate::translate_popup::TranslatePopup;
 pub fn run(args: Vec<String>) -> Result<(), String> {
     crate::logutil::init(&args);
     native::init_process();
+    crate::logutil::log(&format!("app startup pid={}", std::process::id()));
     let cfg = config::load().unwrap_or_default();
     crate::logutil::set_level(&cfg.log_level);
     set_lang(cfg.lang());
     crate::draw::set_chrome_theme(&cfg.theme);
 
     let cmd = crate::ipc::parse_cli_cmd(&args);
-    match crate::ipc::claim_or_forward(cmd)? {
+    let _instance_guard = match crate::ipc::claim_or_forward(cmd)? {
         crate::ipc::Boot::Forwarded => return Ok(()),
-        crate::ipc::Boot::Primary(mtx) => {
-            let _ = mtx;
-        }
-    }
+        crate::ipc::Boot::Primary(guard) => guard,
+    };
 
     let start_snip = args.iter().any(|a| a == "--snip" || a == "snip");
     let start_pin = args
@@ -61,6 +61,12 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let proxy = event_loop.create_proxy();
     crate::ipc::spawn_server(proxy.clone());
+    #[cfg(windows)]
+    let capture_worker = crate::capture_worker::CaptureWorker::start(proxy.clone());
+    #[cfg(windows)]
+    if let Err(err) = &capture_worker {
+        crate::logutil::error(&format!("cannot start capture worker: {err}"));
+    }
     #[cfg(not(feature = "lite"))]
     if args.iter().any(|arg| arg == "--automation") {
         crate::automation::spawn_server(proxy.clone())?;
@@ -96,7 +102,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         last_click: None,
         pins_hidden: false,
         snip: SnipSchedule::default(),
-        snip_phase: SnipPhase::Idle,
+        snip_session: Session::default(),
+        #[cfg(windows)]
+        capture_worker: capture_worker.ok(),
+        #[cfg(windows)]
+        capture_deadline: None,
         session_restored: false,
         restore: DesktopRestore::default(),
         prefs: None,
@@ -112,58 +122,14 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         update_inflight: false,
         update_poll_at: None,
         pending_installer: None,
-        #[cfg(windows)]
-        dxgi_prefetched: false,
-        #[cfg(windows)]
-        dxgi_prefetch_at: Some(Instant::now() + Duration::from_millis(500)),
-        #[cfg(windows)]
-        dxgi_idle_at: None,
     };
-    event_loop.run_app(&mut app).map_err(|e| e.to_string())
-}
-
-/// Single source of truth for the snip lifecycle.
-///
-/// Replaces the previous implicit combination of `overlay.is_some()`,
-/// `snip.at.is_some()` and `snip.countdown.is_some()`. The maintained
-/// invariant is: `phase == Overlay` iff `overlay.is_some()`, and
-/// `phase == Idle` iff none of `overlay`/`snip.at`/`snip.countdown` are set.
-/// Every transition below keeps this invariant, so the old tri-state read in
-/// `request_snip` (`overlay || snip.at || snip.countdown`) is exactly
-/// `phase != Idle`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SnipPhase {
-    /// Nothing pending; hotkeys/tray can arm a new snip.
-    Idle,
-    /// Countdown window ticking down (`snip.countdown` is `Some`).
-    Countdown,
-    /// Fallback hidden, waiting `hide_wait_ms()` before the grab.
-    HideWait,
-    /// Capture taken, annotation overlay is live (`overlay` is `Some`).
-    Overlay,
-}
-
-impl SnipPhase {
-    /// Phase entered when a snip is armed: `Countdown` if a delay is
-    /// configured, otherwise jump straight to `HideWait`.
-    fn arm(delay_enabled: bool) -> Self {
-        if delay_enabled {
-            SnipPhase::Countdown
-        } else {
-            SnipPhase::HideWait
-        }
-    }
-
-    /// Phase after a single countdown tick. While `left > 1` we stay in
-    /// `Countdown`; the final tick (`left <= 1`) transitions to `HideWait`
-    /// and the grab proceeds.
-    fn countdown_tick(left: u32) -> Self {
-        if left > 1 {
-            SnipPhase::Countdown
-        } else {
-            SnipPhase::HideWait
-        }
-    }
+    let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
+    crate::logutil::log(&format!(
+        "event loop exited pid={} status={}",
+        std::process::id(),
+        if result.is_ok() { "ok" } else { "error" }
+    ));
+    result
 }
 
 #[derive(Default)]
@@ -209,7 +175,11 @@ struct App {
     last_click: Option<(WindowId, Instant, Point)>,
     pins_hidden: bool,
     snip: SnipSchedule,
-    snip_phase: SnipPhase,
+    snip_session: Session,
+    #[cfg(windows)]
+    capture_worker: Option<crate::capture_worker::CaptureWorker>,
+    #[cfg(windows)]
+    capture_deadline: Option<Instant>,
     session_restored: bool,
     restore: DesktopRestore,
     prefs: Option<crate::prefs_win::PrefsWin>,
@@ -230,12 +200,6 @@ struct App {
     update_inflight: bool,
     update_poll_at: Option<Instant>,
     pending_installer: Option<std::path::PathBuf>,
-    #[cfg(windows)]
-    dxgi_prefetched: bool,
-    #[cfg(windows)]
-    dxgi_prefetch_at: Option<Instant>,
-    #[cfg(windows)]
-    dxgi_idle_at: Option<Instant>,
 }
 
 impl App {
@@ -369,7 +333,7 @@ impl App {
 
     fn request_snip(&mut self, event_loop: &ActiveEventLoop, translate: bool) {
         if cfg!(feature = "lite") && translate { return; }
-        if self.snip_phase == SnipPhase::Overlay {
+        if self.snip_session.has_overlay() {
             let closing_resnip = self
                 .overlay
                 .as_ref()
@@ -394,11 +358,8 @@ impl App {
                 return;
             }
         }
-        if self.snip_phase != SnipPhase::Idle {
-            return;
-        }
-        #[cfg(windows)]
-        { self.dxgi_idle_at = None; }
+        let Some(id) = self.snip_session.arm() else { return; };
+        crate::logutil::log(&format!("snip {id:?} preparing"));
         self.snip.translate_next = translate;
         let delay = self.cfg.snip_delay;
         if delay > 0 {
@@ -408,11 +369,9 @@ impl App {
                 Err(e) => crate::logutil::log(&format!("countdown: {e}")),
             }
             self.snip.at = Some(Instant::now() + Duration::from_secs(1));
-            self.snip_phase = SnipPhase::arm(true);
         } else {
             self.prepare_capture_hide();
             self.snip.at = Some(Instant::now() + Duration::from_millis(self.hide_wait_ms()));
-            self.snip_phase = SnipPhase::arm(false);
         }
     }
 
@@ -457,84 +416,113 @@ impl App {
         }
     }
 
-    fn begin_snip(&mut self, event_loop: &ActiveEventLoop) {
-        if self.snip_phase == SnipPhase::Overlay {
+    fn finish_snip_session(&mut self, id: SessionId, show_shell: bool) {
+        if !self.snip_session.finish(id) {
             return;
         }
-        self.restore.wait_after_overlay = false;
-        crate::draw::set_chrome_theme(&self.cfg.theme);
-        crate::logutil::log("begin_snip capture");
-        if self.pending_history.is_none() && !self.cfg.private_mode && self.cfg.history_max > 0 && self.history.entries.is_empty() {
-            self.restore_history();
-        }
-        let t0 = Instant::now();
-        let translate = self.snip.translate_next;
-        self.snip.translate_next = false;
-        crate::logutil::step("before capture");
-        let dump = self.dump_capture && !self.cfg.private_mode;
+        self.snip = SnipSchedule::default();
+        #[cfg(windows)]
+        { self.capture_deadline = None; }
         #[cfg(unix)]
-        if self.input_hold.is_none() {
-            self.input_hold = Some(crate::x11util::InputHold::grab());
-        }
-        #[cfg(unix)]
-        let grabbed = Capture::grab_while_held(dump);
-        #[cfg(not(unix))]
-        let grabbed = if self.restore.discard_dxgi_frame {
-            self.restore.discard_dxgi_frame = false;
-            Capture::grab_fresh(dump)
-        } else {
-            Capture::grab(dump)
-        };
-        match grabbed {
-            Ok(cap) => match Overlay::start(
-                event_loop,
-                cap,
-                SnipHistory::new(),
-                if self.cfg.private_mode { 0 } else { self.cfg.history_max },
-                self.cfg.dim_alpha,
-                translate,
-                self.proxy.clone(),
-                self.pump_win.clone(),
-                #[cfg(unix)]
-                self.input_hold.take(),
-            ) {
-                Ok(mut ov) => {
-                    ov.history = std::mem::take(&mut self.history);
-                    ov.pending_history = self.pending_history.take();
-                    self.pump_win = Some(ov.window_rc());
-                    self.overlay = Some(ov);
-                    self.snip_phase = SnipPhase::Overlay;
-                }
-                Err(e) => {
-                    #[cfg(unix)]
-                    {
-                        self.input_hold = None;
-                    }
-                    crate::logutil::error(&format!("overlay: {e}"));
-                    self.snip_phase = SnipPhase::Idle;
-                }
-            },
-            Err(e) => {
-                #[cfg(unix)]
-                {
-                    self.input_hold = None;
-                }
-                crate::logutil::error(&format!("capture: {e}"));
-                self.snip_phase = SnipPhase::Idle;
-            }
-        }
-        // Capture or overlay initialization failed. Undo prepare_capture_hide
-        // so the application does not disappear from the tray on failure.
-        if self.snip_phase == SnipPhase::Idle {
+        { self.input_hold = None; }
+        if show_shell {
+            crate::native::cloak_shell_trays(false);
             self.restore_fallback_if_needed();
             if let Some(tray) = &self.tray {
                 tray.show_icon();
             }
-            #[cfg(windows)]
-            { self.dxgi_idle_at = Some(Instant::now() + Duration::from_secs(15)); }
-            crate::logutil::error("snip initialization failed; restored tray and returned to idle");
         }
-        crate::logutil::ms("begin_snip total", t0);
+        crate::logutil::log(&format!("snip {id:?} idle"));
+    }
+
+    fn snip_failed(&mut self, id: SessionId, phase: &str, error: &str) {
+        if self.snip_session.id() != Some(id) {
+            return;
+        }
+        crate::logutil::error(&format!("snip {id:?} {phase}: {error}"));
+        self.finish_snip_session(id, true);
+        #[cfg(windows)]
+        crate::dialog::notify_snip_failure();
+    }
+
+    fn begin_snip(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(id) = self.snip_session.id() else { return; };
+        if !self.snip_session.transition(id, Phase::Capturing) {
+            return;
+        }
+        self.restore.wait_after_overlay = false;
+        crate::draw::set_chrome_theme(&self.cfg.theme);
+        crate::logutil::log(&format!("snip {id:?} capturing"));
+        let dump = !self.cfg.private_mode
+            && (self.dump_capture || std::env::var_os("PINSHOT_DUMP_CAPTURE").is_some());
+        #[cfg(windows)]
+        {
+            let _ = event_loop;
+            let fresh = std::mem::take(&mut self.restore.discard_dxgi_frame);
+            let request = self.capture_worker.as_ref()
+                .ok_or_else(|| "capture worker unavailable".to_string())
+                .and_then(|worker| worker.request(id, fresh, dump));
+            match request {
+                Ok(()) => self.capture_deadline = Some(Instant::now() + crate::capture_worker::DEADLINE),
+                Err(err) => self.snip_failed(id, "capture dispatch", &err),
+            }
+        }
+        #[cfg(unix)]
+        {
+            if self.input_hold.is_none() {
+                self.input_hold = Some(crate::x11util::InputHold::grab());
+            }
+            self.capture_done(event_loop, id, Capture::grab_while_held(dump));
+        }
+    }
+
+    fn capture_done(&mut self, event_loop: &ActiveEventLoop, id: SessionId, result: Result<Capture, String>) {
+        if self.snip_session.id() != Some(id) || self.snip_session.phase() != Phase::Capturing {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if self.capture_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                self.snip_failed(id, "capture timeout", "deadline elapsed");
+                return;
+            }
+            self.capture_deadline = None;
+        }
+        let cap = match result {
+            Ok(cap) => cap,
+            Err(e) => {
+                self.snip_failed(id, "capture", &e);
+                return;
+            }
+        };
+        if self.pending_history.is_none() && !self.cfg.private_mode && self.cfg.history_max > 0 && self.history.entries.is_empty() {
+            self.restore_history();
+        }
+        let overlay_started = Instant::now();
+        crate::logutil::log(&format!("snip {id:?} creating overlay backend={}", cap.backend));
+        let result = Overlay::start(
+            event_loop,
+            cap,
+            SnipHistory::new(),
+            if self.cfg.private_mode { 0 } else { self.cfg.history_max },
+            self.cfg.dim_alpha,
+            std::mem::take(&mut self.snip.translate_next),
+            self.proxy.clone(),
+            self.pump_win.clone(),
+            #[cfg(unix)]
+            self.input_hold.take(),
+        );
+        match result {
+            Ok(mut ov) => {
+                self.snip_session.transition(id, Phase::Selecting);
+                ov.history = std::mem::take(&mut self.history);
+                ov.pending_history = self.pending_history.take();
+                self.pump_win = Some(ov.window_rc());
+                self.overlay = Some(ov);
+                crate::logutil::log(&format!("snip {id:?} selecting elapsed_ms={}", overlay_started.elapsed().as_millis()));
+            }
+            Err(e) => self.snip_failed(id, "overlay creation", &e),
+        }
     }
 
     fn pin_clipboard(&mut self, event_loop: &ActiveEventLoop) {
@@ -593,6 +581,7 @@ impl App {
     }
 
     fn finish_overlay(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(id) = self.snip_session.id() else { return; };
         let Some(mut ov) = self.overlay.take() else {
             return;
         };
@@ -600,6 +589,9 @@ impl App {
             self.overlay = Some(ov);
             return;
         };
+        let edit_phase = if ov.has_selection() { Phase::Editing } else { Phase::Selecting };
+        self.snip_session.transition(id, edit_phase);
+        self.snip_session.transition(id, Phase::Outputting);
         use crate::output::OutputService;
         let outcome = match &res {
             OverlayResult::Copy(img, _) => OutputService::copy(img),
@@ -610,6 +602,7 @@ impl App {
         };
         if !matches!(outcome, Ok(true)) {
             if outcome.is_err() { crate::logutil::error("output failed, returning to editor"); }
+            self.snip_session.transition(id, edit_phase);
             ov.resume_editing(outcome.is_err());
             self.overlay = Some(ov);
             return;
@@ -628,7 +621,6 @@ impl App {
             self.pending_history = Some(pending);
         }
         let resnip = matches!(res, OverlayResult::Resnip);
-        self.snip_phase = SnipPhase::Idle;
         ov.hide_for_capture();
         self.pump_win = Some(ov.window_rc());
         drop(ov);
@@ -636,18 +628,12 @@ impl App {
         crate::native::release_stray_grabs();
         self.retire_pump_window();
         self.persist_overlay_history(persist);
+        self.finish_snip_session(id, !resnip);
         if resnip {
             self.restore.wait_after_overlay = true;
             self.restore.discard_dxgi_frame = true;
             crate::logutil::log("resnip: wait 150ms for overlay to leave the DXGI frame");
             self.request_snip(event_loop, false);
-        } else {
-            #[cfg(windows)]
-            { self.dxgi_idle_at = Some(Instant::now() + Duration::from_secs(15)); }
-            self.restore_fallback_if_needed();
-            if let Some(tray) = &self.tray {
-                tray.show_icon();
-            }
         }
     }
 
@@ -1431,6 +1417,8 @@ impl App {
     fn dispatch_user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::Hotkey(command) => self.handle_hotkey(event_loop, command),
+            #[cfg(windows)]
+            AppEvent::CaptureDone(id, result) => self.capture_done(event_loop, id, result),
             AppEvent::Tray(command) => self.handle_tray_command(event_loop, command),
             AppEvent::PrefsApplied(cfg) => self.apply_cfg(cfg),
             AppEvent::RaisePrefs => {
@@ -1549,10 +1537,6 @@ impl App {
         }
         if let Some(text) = follow {
             self.spawn_translate(pin, text);
-        }
-        #[cfg(windows)]
-        if self.snip_phase == SnipPhase::Idle {
-            self.dxgi_idle_at = Some(Instant::now() + Duration::from_secs(15));
         }
     }
 
@@ -1813,6 +1797,10 @@ impl App {
             }
         }
         ov.handle(event);
+        if let Some(id) = self.snip_session.id() {
+            let phase = if ov.has_selection() { Phase::Editing } else { Phase::Selecting };
+            self.snip_session.transition(id, phase);
+        }
         self.finish_overlay(event_loop);
         true
     }
@@ -1825,7 +1813,6 @@ impl App {
             return;
         }
         event_loop.set_control_flow(ControlFlow::Wait);
-        self.prefetch_dxgi(event_loop);
         let poll = self
             .update_poll_at
             .map(|t| t.elapsed() >= Duration::from_secs(60))
@@ -1848,8 +1835,6 @@ impl App {
         self.pump_overlay_and_schedule_wake(event_loop);
         self.maintain_windows(event_loop);
         crate::cursor::flush(event_loop);
-        #[cfg(windows)]
-        self.reap_idle_dxgi(event_loop);
     }
 
 }
@@ -1897,51 +1882,6 @@ impl App {
         }
     }
 
-    #[cfg(windows)]
-    fn prefetch_dxgi(&mut self, event_loop: &ActiveEventLoop) {
-        if self.dxgi_prefetched {
-            return;
-        }
-        let Some(at) = self.dxgi_prefetch_at else {
-            return;
-        };
-        if Instant::now() < at {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(at));
-            return;
-        }
-        if crate::capture::Capture::prefetch() {
-            self.dxgi_prefetched = true;
-            self.dxgi_prefetch_at = None;
-            if self.snip_phase == SnipPhase::Idle {
-                self.dxgi_idle_at = Some(Instant::now() + Duration::from_secs(15));
-            }
-        } else {
-            // Locked desktops reject DuplicateOutput; retry after unlock.
-            let next = Instant::now() + Duration::from_secs(2);
-            self.dxgi_prefetch_at = Some(next);
-            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
-        }
-    }
-
-    #[cfg(windows)]
-    fn reap_idle_dxgi(&mut self, event_loop: &ActiveEventLoop) {
-        if self.snip_phase != SnipPhase::Idle { return; }
-        let Some(at) = self.dxgi_idle_at else { return; };
-        if Instant::now() >= at {
-            self.dxgi_idle_at = None;
-            crate::capture::Capture::release_idle();
-        } else {
-            match event_loop.control_flow() {
-                ControlFlow::Poll => {},
-                ControlFlow::WaitUntil(next) if next <= at => {},
-                _ => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    fn prefetch_dxgi(&mut self, _event_loop: &ActiveEventLoop) {}
-
     fn pump_overlay_and_schedule_wake(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(ov) = &mut self.overlay {
             if ov.peek_result().is_none() {
@@ -1962,6 +1902,16 @@ impl App {
             return;
         }
         let mut wake = self.snip.at;
+        #[cfg(windows)]
+        if let Some(deadline) = self.capture_deadline {
+            if Instant::now() >= deadline {
+                if let Some(id) = self.snip_session.id() {
+                    self.snip_failed(id, "capture timeout", "deadline elapsed");
+                }
+            } else {
+                wake = Some(wake.map_or(deadline, |at| at.min(deadline)));
+            }
+        }
         for p in &self.pins {
             if let Some(t) = p.next_wake() {
                 wake = Some(wake.map(|w| w.min(t)).unwrap_or(t));
@@ -1982,7 +1932,7 @@ impl App {
             event_loop.set_control_flow(ControlFlow::WaitUntil(at));
             return;
         }
-        if self.snip.countdown.is_some() {
+        if self.snip.countdown_left > 0 {
             if self.snip.countdown_left > 1 {
                 self.snip.countdown_left -= 1;
                 if let Some(cd) = &mut self.snip.countdown {
@@ -1990,17 +1940,14 @@ impl App {
                 }
                 self.snip.at = Some(Instant::now() + Duration::from_secs(1));
             } else {
+                self.snip.countdown_left = 0;
                 self.snip.countdown = None;
                 self.prepare_capture_hide();
                 self.snip.at = Some(Instant::now() + Duration::from_millis(self.hide_wait_ms()));
-                self.snip_phase = SnipPhase::countdown_tick(self.snip.countdown_left);
             }
         } else {
             self.snip.at = None;
             self.begin_snip(event_loop);
-            if self.snip_phase != SnipPhase::Overlay {
-                self.restore_fallback_if_needed();
-            }
         }
     }
 }
@@ -2052,57 +1999,5 @@ mod history_cache_tests {
         assert_eq!(read_manifest().entries.len(), 2);
         assert!(history.entries.iter().all(|e| e.disk.as_ref().unwrap().is_file()));
         std::fs::remove_dir_all(dir).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod snip_phase_tests {
-    use super::*;
-
-    #[test]
-    fn arm_selects_countdown_or_hidewait() {
-        assert_eq!(SnipPhase::arm(true), SnipPhase::Countdown);
-        assert_eq!(SnipPhase::arm(false), SnipPhase::HideWait);
-    }
-
-    #[test]
-    fn countdown_tick_stays_until_final() {
-        assert_eq!(SnipPhase::countdown_tick(5), SnipPhase::Countdown);
-        assert_eq!(SnipPhase::countdown_tick(2), SnipPhase::Countdown);
-        assert_eq!(SnipPhase::countdown_tick(1), SnipPhase::HideWait);
-        assert_eq!(SnipPhase::countdown_tick(0), SnipPhase::HideWait);
-    }
-
-    #[test]
-    fn variants_are_distinct() {
-        // Single-source-of-truth invariant relied on by request_snip /
-        // begin_snip / finish_overlay / advance_snip_schedule: each phase is a
-        // unique discriminant, so the "phase != Idle" / "phase == Overlay"
-        // guards can never collide.
-        let all = [
-            SnipPhase::Idle,
-            SnipPhase::Countdown,
-            SnipPhase::HideWait,
-            SnipPhase::Overlay,
-        ];
-        for i in 0..all.len() {
-            for j in 0..all.len() {
-                if i != j {
-                    assert_ne!(all[i], all[j]);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn overlay_is_the_only_live_state() {
-        // Documented contract: `phase == Overlay` iff `overlay.is_some()`
-        // (enforced in begin_snip / finish_overlay). `Overlay` must therefore
-        // be reachable only from the capture path and is the sole "live"
-        // state among the four.
-        let live = SnipPhase::Overlay;
-        assert_ne!(live, SnipPhase::Idle);
-        assert_ne!(live, SnipPhase::Countdown);
-        assert_ne!(live, SnipPhase::HideWait);
     }
 }
