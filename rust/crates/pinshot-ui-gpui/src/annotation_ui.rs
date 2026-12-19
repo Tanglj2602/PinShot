@@ -6,12 +6,7 @@ use pinshot_core::{
     color::Rgba,
     geom::Point,
 };
-use pinshot_core::{
-    geom::Rect,
-    icons::{IconKind, draw_icon},
-    raster::Raster,
-    render,
-};
+use pinshot_core::{geom::Rect, raster::Raster, render};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 pub struct AnnotationUi {
@@ -27,7 +22,11 @@ pub struct AnnotationUi {
     windows: Vec<Rect>,
     hover: Option<Rect>,
     preview: Arc<RenderImage>,
-    icons: Vec<Arc<RenderImage>>,
+    icons: Vec<[Arc<RenderImage>; 2]>,
+    dark: bool,
+    selection_origin: (i32, i32),
+    allow_pin: bool,
+    allow_ocr: bool,
     origin: Rc<Cell<gpui::Point<Pixels>>>,
     dragging: bool,
     cropping: bool,
@@ -45,6 +44,10 @@ impl AnnotationUi {
         editor.set_tool(Some(Tool::Rect));
         let crate::SnipView {
             frame: base,
+            dark,
+            screen_origin,
+            allow_pin,
+            allow_ocr,
             windows,
             output,
             on_editing,
@@ -68,19 +71,12 @@ impl AnnotationUi {
         ]
         .into_iter()
         .map(|tool| {
-            let mut pm = tiny_skia::Pixmap::new(40, 40).unwrap();
-            draw_icon(
-                &mut pm,
-                IconKind::from_id(tool.id()).unwrap(),
-                Rect::new(0., 0., 40., 40.),
-                None,
-            );
-            let mut rgba = Vec::with_capacity(6400);
-            for px in pm.pixels() {
-                let c = px.demultiply();
-                rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-            }
-            to_image(Raster::from_rgba(40, 40, rgba).unwrap())
+            let idle = if dark { [211, 221, 236] } else { [45, 61, 84] };
+            let selected = if dark { [160, 201, 255] } else { [20, 73, 156] };
+            [
+                to_image(crate::icons::glyph(tool, idle)),
+                to_image(crate::icons::glyph(tool, selected)),
+            ]
         })
         .collect();
         Self {
@@ -97,6 +93,10 @@ impl AnnotationUi {
             hover: None,
             preview,
             icons,
+            dark,
+            selection_origin: screen_origin,
+            allow_pin,
+            allow_ocr,
             origin: Rc::new(Cell::new(gpui::point(px(0.), px(0.)))),
             dragging: false,
             cropping: false,
@@ -173,6 +173,11 @@ impl AnnotationUi {
             self.status = "裁剪失败，选区保留".into();
             return;
         };
+        let (x, y, _, _) = rect.to_i32();
+        self.selection_origin = (
+            self.selection_origin.0.saturating_add(x),
+            self.selection_origin.1.saturating_add(y),
+        );
         self.width = cropped.width;
         self.height = cropped.height;
         let next = to_image(cropped.clone());
@@ -200,7 +205,7 @@ impl AnnotationUi {
             return;
         };
         let frame = render::compose(base, &self.editor.visible_shapes());
-        let Some(job) = (self.output)(action, frame) else {
+        let Some(job) = (self.output)(action, frame, self.selection_origin) else {
             self.status = "已取消，选区保留".into();
             cx.notify();
             return;
@@ -216,6 +221,8 @@ impl AnnotationUi {
                 this.status = match (action, result) {
                     (crate::OutputAction::Copy, Ok(())) => "已复制图像".into(),
                     (crate::OutputAction::Save, Ok(())) => "已保存图像".into(),
+                    (crate::OutputAction::Pin, Ok(())) => "已贴图".into(),
+                    (crate::OutputAction::Recognize { .. }, Ok(())) => "已发送识别任务".into(),
                     (_, Err(err)) => format!("输出失败: {err}"),
                 };
                 cx.notify();
@@ -416,10 +423,17 @@ impl AnnotationUi {
     }
 
     pub fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = if self.dark { 0x211f2a } else { 0xffffff };
+        let surface = if self.dark { 0x171620 } else { 0xf3f5f8 };
+        let ink = if self.dark { 0xe7eaf1 } else { 0x20242b };
+        let idle = if self.dark { 0x2c2d3b } else { 0xf3f6fa };
+        let hover = if self.dark { 0x3c4155 } else { 0xe7eff9 };
+        let selected_fill = if self.dark { 0x394d71 } else { 0xdbeafe };
+        let selected_outline = if self.dark { 0x668fc9 } else { 0x7fa6da };
         if self.fullscreen_select {
             return self.selection_view(cx);
         }
-        let mut toolbar = div().flex().gap_2().p_3().bg(rgb(0xffffff));
+        let mut toolbar = div().flex().gap_2().p_3().bg(rgb(panel));
         let tools = [
             (Tool::Select, "选择"),
             (Tool::Rect, "矩形"),
@@ -433,6 +447,7 @@ impl AnnotationUi {
             (Tool::Eraser, "橡皮擦"),
         ];
         for (i, (tool, label)) in tools.into_iter().enumerate() {
+            let selected = self.editor.tool == Some(tool);
             toolbar = toolbar.child(
                 div()
                     .id(("tool", i))
@@ -440,11 +455,16 @@ impl AnnotationUi {
                     .py_2()
                     .rounded_md()
                     .cursor_pointer()
-                    .bg(rgb(if self.editor.tool == Some(tool) {
-                        0xdbeafe
-                    } else {
-                        0xf4f5f7
-                    }))
+                    .border_1()
+                    .border_color(rgb(if selected { selected_outline } else { idle }))
+                    .bg(rgb(if selected { selected_fill } else { idle }))
+                    .hover(move |style| {
+                        if selected {
+                            style.bg(rgb(selected_fill))
+                        } else {
+                            style.bg(rgb(hover))
+                        }
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.text_entry = None;
                         this.editor.set_tool(Some(tool));
@@ -457,12 +477,12 @@ impl AnnotationUi {
                             .flex_col()
                             .items_center()
                             .gap_1()
-                            .child(img(self.icons[i].clone()).size(px(20.)))
+                            .child(img(self.icons[i][usize::from(selected)].clone()).size(px(24.)))
                             .child(label),
                     ),
             );
         }
-        let mut properties = div().flex().items_center().gap_3().p_3().bg(rgb(0xffffff));
+        let mut properties = div().flex().items_center().gap_3().p_3().bg(rgb(panel));
         if let Some(tool) = self.editor.tool.filter(|t| *t != Tool::Select) {
             let style = self.editor.style(tool).clone();
             for (i, color) in [0xef4444, 0xf59e0b, 0x16a34a, 0x2563eb, 0x171717, 0xffffff]
@@ -575,7 +595,7 @@ impl AnnotationUi {
                 .items_center()
                 .gap_2()
                 .p_2()
-                .bg(rgb(0xffffff))
+                .bg(rgb(panel))
                 .child(div().flex_1().min_w_0().child(entry.clone()))
                 .child(
                     div()
@@ -609,7 +629,7 @@ impl AnnotationUi {
                         })),
                 )
         });
-        let actions = div()
+        let mut actions = div()
             .flex()
             .gap_3()
             .p_3()
@@ -653,14 +673,34 @@ impl AnnotationUi {
                         this.output(crate::OutputAction::Save, cx);
                     })),
             );
+        if self.allow_pin {
+            actions = actions.child(
+                div()
+                    .id("pin-native")
+                    .cursor_pointer()
+                    .child("贴图")
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.output(crate::OutputAction::Pin, cx)),
+                    ),
+            );
+        }
+        if self.allow_ocr {
+            for (id, label, translate) in [("ocr", "OCR", false), ("translate", "翻译", true)] {
+                actions = actions.child(div().id(id).cursor_pointer().child(label).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.output(crate::OutputAction::Recognize { translate }, cx)
+                    }),
+                ));
+            }
+        }
         div()
             .size_full()
             .flex()
             .flex_col()
             .gap_2()
             .p_3()
-            .bg(rgb(0xf3f5f8))
-            .text_color(rgb(0x20242b))
+            .bg(rgb(surface))
+            .text_color(rgb(ink))
             .child(toolbar)
             .child(properties)
             .children(text_panel)

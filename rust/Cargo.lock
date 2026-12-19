@@ -3743,6 +3743,7 @@ version = "0.3.3"
 dependencies = [
  "chrono",
  "fontdue",
+ "fs2",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

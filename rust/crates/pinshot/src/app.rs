@@ -107,6 +107,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         gpui_hotkey: args.iter().any(|arg| arg == "--gpui-hotkey"),
         #[cfg(all(windows, feature = "gpui-ui"))]
         gpui_active: false,
+        #[cfg(all(windows, feature = "gpui-ui"))]
+        gpui_settings_active: false,
         #[cfg(windows)]
         diagnostic_snip_fault: if args.iter().any(|arg| arg == "--debug") {
             match std::env::var("PINSHOT_DIAGNOSTIC_SNIP_FAULT").as_deref() {
@@ -213,6 +215,8 @@ struct App {
     gpui_hotkey: bool,
     #[cfg(all(windows, feature = "gpui-ui"))]
     gpui_active: bool,
+    #[cfg(all(windows, feature = "gpui-ui"))]
+    gpui_settings_active: bool,
     #[cfg(windows)]
     diagnostic_snip_fault: Option<SnipFault>,
     #[cfg(windows)]
@@ -373,7 +377,7 @@ impl App {
     fn request_snip(&mut self, event_loop: &ActiveEventLoop, translate: bool) {
         if cfg!(feature = "lite") && translate { return; }
         #[cfg(all(windows, feature = "gpui-ui"))]
-        if self.gpui_active { return; }
+        if self.gpui_active || self.gpui_settings_active { return; }
         if self.snip_session.has_overlay() {
             let closing_resnip = self
                 .overlay
@@ -552,14 +556,26 @@ impl App {
             let cfg = self.cfg.clone();
             let proxy = self.proxy.clone();
             match std::thread::Builder::new().name("pinshot-gpui".into()).spawn(move || {
-                let windows = crate::detect::translated_windows(cap.virtual_origin);
                 let editing_proxy = proxy.clone();
                 let mut completion = GpuiCompletion { proxy, id, result: None };
+                let windows = crate::detect::translated_windows(cap.virtual_origin);
                 let ready_proxy = completion.proxy.clone();
+                let output_proxy = completion.proxy.clone();
+                let transfer: crate::GpuiTransfer = std::sync::Arc::new(move |action, image, pos| {
+                    let (response, result) = std::sync::mpsc::channel();
+                    let timeout = Duration::from_secs(5);
+                    let deadline = Instant::now() + timeout;
+                    output_proxy.send_event(AppEvent::GpuiOutput {
+                        id, action, image, pos, deadline, response,
+                    }).map_err(|_| "native output window unavailable".to_string())?;
+                    result.recv_timeout(timeout).map_err(|_| "native output timed out".to_string())?
+                });
                 let result = crate::gpui_view(
                     cap.composed,
+                    cap.virtual_origin,
                     windows,
                     cfg,
+                    Some(transfer),
                     move || { let _ = ready_proxy.send_event(AppEvent::GpuiReady(id)); },
                     move || { let _ = editing_proxy.send_event(AppEvent::GpuiEditing(id)); },
                 );
@@ -1097,6 +1113,29 @@ impl App {
         }
     }
 
+    fn open_config_settings(&mut self) {
+        #[cfg(all(windows, feature = "gpui-ui"))]
+        if self.gpui_hotkey {
+            if self.gpui_settings_active || self.snip_session.phase() != Phase::Idle { return; }
+            let cfg = self.cfg.clone();
+            let proxy = self.proxy.clone();
+            let apply_proxy = proxy.clone();
+            let apply: pinshot_ui_gpui::SettingsApply = std::sync::Arc::new(move |base, draft| {
+                let updated = config::save_changes(&base, &draft).map_err(|err| err.to_string())?;
+                let _ = apply_proxy.send_event(AppEvent::PrefsApplied(updated.clone()));
+                Ok(updated)
+            });
+            if std::thread::Builder::new().name("pinshot-gpui-settings".into()).spawn(move || {
+                let result = pinshot_ui_gpui::run_settings(cfg, apply);
+                let _ = proxy.send_event(AppEvent::GpuiSettingsClosed(result));
+            }).is_ok() {
+                self.gpui_settings_active = true;
+                return;
+            }
+        }
+        prefs::open(self.cfg.clone(), self.proxy.clone());
+    }
+
     fn open_prefs_win(&mut self, event_loop: &ActiveEventLoop) {
         if self.prefs.is_some() {
             let _ = self.proxy.send_event(AppEvent::RaisePrefs);
@@ -1366,7 +1405,7 @@ impl App {
                 }
             }
             Command::Quit => self.request_quit(event_loop),
-            Command::OpenSettings => prefs::open(self.cfg.clone(), self.proxy.clone()),
+            Command::OpenSettings => self.open_config_settings(),
             Command::CaptureTranslate => self.request_snip(event_loop, true),
             Command::SelectionTranslate => {
                 if self.overlay.is_none() {
@@ -1378,22 +1417,12 @@ impl App {
 
     fn handle_tray_command(&mut self, event_loop: &ActiveEventLoop, command: TrayCmd) {
         match command {
-            TrayCmd::Snip => {
-                if let Some(tray) = &self.tray {
-                    tray.hide_icon();
-                }
-                self.request_snip(event_loop, false);
-            }
+            TrayCmd::Snip => self.request_snip(event_loop, false),
             TrayCmd::Pin => self.pin_clipboard(event_loop),
             TrayCmd::HideAll => self.toggle_pins(),
-            TrayCmd::Settings => prefs::open(self.cfg.clone(), self.proxy.clone()),
+            TrayCmd::Settings => self.open_config_settings(),
             TrayCmd::Quit => self.request_quit(event_loop),
-            TrayCmd::Translate => {
-                if let Some(tray) = &self.tray {
-                    tray.hide_icon();
-                }
-                self.request_snip(event_loop, true);
-            }
+            TrayCmd::Translate => self.request_snip(event_loop, true),
             TrayCmd::Restore => self.restore_closed(event_loop),
             TrayCmd::ToggleGroup(name) => self.toggle_group(name),
         }
@@ -1529,6 +1558,39 @@ impl App {
                             self.gpui_hotkey = false;
                             self.snip_failed(id, "GPUI window", &err);
                         }
+                    }
+                }
+            }
+            #[cfg(all(windows, feature = "gpui-ui"))]
+            AppEvent::GpuiOutput { id, action, image, pos, deadline, response } => {
+                use pinshot_ui_gpui::OutputAction;
+                let result = if Instant::now() >= deadline
+                    || !self.gpui_active
+                    || self.snip_session.id() != Some(id) {
+                    Err("screenshot session is no longer active".into())
+                } else {
+                    self.snip_session.transition(id, Phase::Outputting);
+                    let result = match action {
+                        OutputAction::Pin =>
+                            self.spawn_pin_ex(event_loop, image, Some(pos), None, true).map(|_| ()),
+                        OutputAction::Recognize { translate } if !cfg!(feature = "lite") =>
+                            self.handle_overlay_ocr(event_loop, image, translate, pos),
+                        _ => Err("output unavailable for this edition".into()),
+                    };
+                    self.snip_session.transition(id, Phase::Editing);
+                    result
+                };
+                let _ = response.send(result);
+            }
+            #[cfg(all(windows, feature = "gpui-ui"))]
+            AppEvent::GpuiSettingsClosed(result) => {
+                self.gpui_settings_active = false;
+                match result {
+                    Ok(true) => prefs::open(self.cfg.clone(), self.proxy.clone()),
+                    Ok(false) => {}
+                    Err(err) => {
+                        crate::logutil::error(&format!("GPUI settings window: {err}"));
+                        prefs::open(self.cfg.clone(), self.proxy.clone());
                     }
                 }
             }

@@ -3,6 +3,8 @@
 //! flags, and does not write a separate settings or history file.
 #[cfg(any(windows, test))]
 mod geometry;
+#[cfg(any(windows, test))]
+mod icons;
 
 #[cfg(windows)]
 mod windows;

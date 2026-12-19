@@ -7,6 +7,7 @@ description = "PinShot domain logic: geometry, annotation, undo, i18n, config"
 rust-version.workspace = true
 
 [dependencies]
+fs2 = "0.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

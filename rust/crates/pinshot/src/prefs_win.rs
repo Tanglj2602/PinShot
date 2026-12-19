@@ -51,6 +51,7 @@ pub struct PrefsWin {
     window: Rc<Window>,
     surface: Surface<Rc<Window>, Rc<Window>>,
     draft: Config,
+    saved: Config,
     proxy: EventLoopProxy<AppEvent>,
     tab: usize,
     hits: Vec<Hit>,
@@ -86,7 +87,8 @@ impl PrefsWin {
         let mut w = Self {
             window,
             surface,
-            draft: cfg,
+            draft: cfg.clone(),
+            saved: cfg,
             proxy,
             tab: 0,
             hits: Vec::new(),
@@ -274,9 +276,15 @@ impl PrefsWin {
             return;
         }
         self.draft = self.draft.clone().validate();
-        if let Err(e) = config::save(&self.draft) {
-            self.status = e.to_string();
-            return;
+        match config::save_changes(&self.saved, &self.draft) {
+            Ok(cfg) => {
+                self.saved = cfg.clone();
+                self.draft = cfg;
+            }
+            Err(e) => {
+                self.status = e.to_string();
+                return;
+            }
         }
         i18n::set_lang(self.draft.lang());
         self.window.set_title(&tr("PinShot Preferences"));
