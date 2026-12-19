@@ -10,7 +10,7 @@ Set-StrictMode -Version Latest
 $systemDlls = @(
     'advapi32.dll', 'avrt.dll', 'bcrypt.dll', 'bcryptprimitives.dll',
     'cfgmgr32.dll', 'combase.dll', 'comctl32.dll', 'comdlg32.dll', 'crypt32.dll',
-    'd3d11.dll', 'd3d12.dll', 'dbghelp.dll', 'dcomp.dll', 'dnsapi.dll', 'dwmapi.dll',
+    'd3d11.dll', 'd3d12.dll', 'dbghelp.dll', 'dcomp.dll', 'dnsapi.dll', 'dwmapi.dll', 'dwrite.dll',
     'dxcore.dll', 'dxgi.dll', 'gdi32.dll', 'imm32.dll', 'iphlpapi.dll',
     'kernel32.dll', 'kernelbase.dll', 'msimg32.dll', 'msvcrt.dll', 'ncrypt.dll',
     'normaliz.dll', 'ntdll.dll', 'ole32.dll', 'oleaut32.dll', 'opengl32.dll',
@@ -24,6 +24,7 @@ $files = @(Get-ChildItem -LiteralPath $PayloadDir -File | Where-Object { $_.Exte
 if (-not ($files | Where-Object Name -eq 'pinshot.exe')) { throw 'Payload has no pinshot.exe' }
 if ($Lite -and ($files | Where-Object { $_.Name -match '(?i)onnx|directml|dxcore|dawn|cuda|cudnn' })) { throw 'Lite package contains an inference/GPU runtime' }
 $localNames = @($files | ForEach-Object { $_.Name.ToLowerInvariant() })
+$missing = [System.Collections.Generic.List[string]]::new()
 $report = foreach ($file in $files) {
     $headers = & $Dumpbin /NOLOGO /HEADERS $file.FullName 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0 -or $headers -notmatch '8664 machine') {
@@ -37,9 +38,15 @@ $report = foreach ($file in $files) {
         if ($Lite -and $dependency -match '(?i)onnx|directml|dxcore|dawn|cuda|cudnn') { throw "Lite imports an unsupported runtime: $($file.Name) -> $dependency" }
         if ($dependency -in $localNames) { $source = 'bundled' }
         elseif ($dependency -in $systemDlls -or $dependency -match '^(api|ext)-ms-win-') { $source = 'Windows' }
-        else { throw "Missing non-system dependency: $($file.Name) -> $dependency" }
+        else {
+            $missing.Add("$($file.Name) -> $dependency")
+            $source = 'missing'
+        }
         "$($file.Name) -> $dependency [$source]"
     }
 }
 $report | Set-Content -LiteralPath (Join-Path $PayloadDir 'runtime-dependencies.txt') -Encoding utf8
+if ($missing.Count -gt 0) {
+    throw ("Missing non-system dependencies:`n" + ($missing -join "`n"))
+}
 Write-Host "PASS: $($files.Count) x64 binaries; all imported dependencies are bundled or Windows components"
